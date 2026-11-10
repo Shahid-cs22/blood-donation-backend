@@ -3,6 +3,7 @@ const Donor = require('../models/Donor');
 const Donation = require('../models/Donation');
 const BloodRequest = require('../models/BloodRequest');
 const DonationCamp = require('../models/DonationCamp');
+const { sendTestEmail } = require('../services/emailService');
 
 /**
  * @desc    Get High-Level Admin Dashboard Statistics & Analytics
@@ -259,6 +260,40 @@ exports.exportCsv = async (req, res, next) => {
     }
 
     return res.status(400).json({ success: false, message: 'Invalid export type. Use donors, requests, or donations.' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Test email delivery (admin diagnostic)
+ * @route   POST /api/admin/test-email
+ * @access  Private (Admin)
+ */
+exports.testEmail = async (req, res, next) => {
+  try {
+    const targetEmail = req.body.email || req.user?.email || process.env.ADMIN_EMAIL;
+    if (!targetEmail) {
+      return res.status(400).json({
+        success: false,
+        message: 'Recipient email address is required.'
+      });
+    }
+
+    const result = await sendTestEmail(targetEmail);
+    if (!result.success) {
+      return res.status(400).json({
+        success: false,
+        message: result.message,
+        error: result.error
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: result.message,
+      messageId: result.messageId
+    });
   } catch (error) {
     next(error);
   }

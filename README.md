@@ -94,6 +94,38 @@
 | `GET` | `/api/admin/export/donors` | Admin Only | Download active donors as CSV |
 | `GET` | `/api/admin/export/requests` | Admin Only | Download blood requests as CSV |
 | `GET` | `/api/admin/export/donations`| Admin Only | Download donation records as CSV |
+| `POST`| `/api/admin/test-email` | Admin Only | Test SMTP configuration & send diagnostic email |
+
+---
+
+## 📧 Email & Nodemailer Configuration Guide
+
+Blood Hero uses Nodemailer for dispatching OTP verification codes, emergency blood alerts, and contact inquiries.
+
+### How to Configure Gmail SMTP (Google App Password)
+Standard Google account passwords are **not accepted** by Google SMTP. You must generate an App Password:
+
+1. Go to your **Google Account Security Settings**: [https://myaccount.google.com/security](https://myaccount.google.com/security)
+2. Ensure **2-Step Verification** is turned **ON**.
+3. Go to **App Passwords**: [https://myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
+4. Under *App name*, enter `Blood Hero`, and click **Create**.
+5. Google will provide a 16-character code (e.g. `abcd efgh ijkl mnop`).
+6. Set the variables in your local `.env` or in your **Render Environment Variables**:
+   ```env
+   EMAIL_SERVICE=gmail
+   EMAIL_USER=your_email@gmail.com
+   EMAIL_PASS=abcdefghijklmnop
+   EMAIL_FROM="Blood Hero Organization" <your_email@gmail.com>
+   ```
+   *(Note: The server automatically strips any spaces from `EMAIL_PASS`).*
+
+### Automated Development Fallback
+If `EMAIL_USER` or `EMAIL_PASS` is not set (or during local offline development), Blood Hero will never block registration. The 6-digit OTP code is automatically logged into the terminal output:
+```
+✉️  [DEV EMAIL DISPATCH]
+   To: user@example.com
+   👉 OTP CODE: >>> 123456 <<<
+```
 
 ---
 

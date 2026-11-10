@@ -1,21 +1,97 @@
 const nodemailer = require('nodemailer');
 
-// Helper to check if SMTP credentials are provided
-const isSmtpConfigured = () => {
-  return Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
+// Sanitize credentials
+const getCleanEmailUser = () => (process.env.EMAIL_USER || '').trim();
+const getCleanEmailPass = () => (process.env.EMAIL_PASS || '').replace(/\s+/g, '');
+
+const isGmailService = () => {
+  const user = getCleanEmailUser().toLowerCase();
+  const host = (process.env.EMAIL_HOST || '').toLowerCase();
+  return (
+    process.env.EMAIL_SERVICE === 'gmail' ||
+    user.endsWith('@gmail.com') ||
+    host.includes('gmail')
+  );
 };
 
-// Create transporter only when configured
+// Helper to check if SMTP credentials are provided
+const isSmtpConfigured = () => {
+  return Boolean(getCleanEmailUser() && getCleanEmailPass());
+};
+
+// Create transporter
 const getTransporter = () => {
+  const user = getCleanEmailUser();
+  const pass = getCleanEmailPass();
+
+  if (isGmailService()) {
+    return nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user,
+        pass
+      },
+      tls: {
+        rejectUnauthorized: false
+      }
+    });
+  }
+
+  // Generic SMTP transporter (SendGrid, Mailgun, Brevo, AWS SES)
   return nodemailer.createTransport({
     host: process.env.EMAIL_HOST || 'smtp.gmail.com',
     port: parseInt(process.env.EMAIL_PORT || '587', 10),
     secure: process.env.EMAIL_PORT === '465',
     auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS
+      user,
+      pass
+    },
+    tls: {
+      rejectUnauthorized: false
     }
   });
+};
+
+const getFromAddress = () => {
+  if (process.env.EMAIL_FROM) {
+    return process.env.EMAIL_FROM;
+  }
+  const user = getCleanEmailUser();
+  if (user) {
+    return `"Blood Hero Organization" <${user}>`;
+  }
+  return '"Blood Hero Organization" <no-reply@bloodhero.org>';
+};
+
+/**
+ * Diagnostic method to test SMTP connectivity
+ */
+const verifySmtpConnection = async () => {
+  if (!isSmtpConfigured()) {
+    console.log('ℹ️  [SMTP Info] EMAIL_USER or EMAIL_PASS not configured. Falling back to local terminal dispatch for OTP codes.');
+    return { configured: false, status: 'unconfigured' };
+  }
+
+  try {
+    const transporter = getTransporter();
+    await transporter.verify();
+    console.log(`✅ [SMTP Connected] Ready to send live emails via ${isGmailService() ? 'Gmail' : (process.env.EMAIL_HOST || 'SMTP')} as ${getCleanEmailUser()}`);
+    return { configured: true, status: 'connected' };
+  } catch (err) {
+    console.error('\n⚠️  [SMTP Error Diagnostics]:', err.message);
+    if (
+      err.message.includes('535') ||
+      err.message.includes('BadCredentials') ||
+      err.message.includes('Username and Password not accepted')
+    ) {
+      console.error('👉 GMAIL AUTHENTICATION TIP: Standard Gmail passwords will be rejected by Google SMTP.');
+      console.error('   Please generate a 16-character Google App Password:');
+      console.error('   1. Turn on 2-Step Verification: https://myaccount.google.com/security');
+      console.error('   2. Create App Password at: https://myaccount.google.com/apppasswords');
+      console.error('   3. Set EMAIL_PASS=<16_character_app_password> in your .env or Render dashboard.\n');
+    }
+    return { configured: true, status: 'error', error: err.message };
+  }
 };
 
 /**
@@ -90,15 +166,15 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
     try {
       const transporter = getTransporter();
       await transporter.sendMail({
-        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        from: getFromAddress(),
         to: email,
         subject: `[Blood Hero] ${title}: ${otp}`,
         html
       });
-      console.log(`📧 Real email sent to ${email} with OTP: ${otp}`);
-      return { success: true };
+      console.log(`📧 Live email delivered to ${email} with OTP: ${otp}`);
+      return { success: true, delivered: true };
     } catch (err) {
-      console.error(`⚠️ Failed to send real email: ${err.message}. Falling back to console log.`);
+      console.error(`⚠️ Failed to deliver live email to ${email}: ${err.message}. Providing terminal fallback.`);
     }
   }
 
@@ -143,7 +219,7 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
     try {
       const transporter = getTransporter();
       await transporter.sendMail({
-        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        from: getFromAddress(),
         to: donorEmail,
         subject: `[Urgent Need] ${requestDetails.bloodGroup} Blood Required at ${requestDetails.hospitalName}`,
         html
@@ -183,7 +259,7 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
     try {
       const transporter = getTransporter();
       await transporter.sendMail({
-        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        from: getFromAddress(),
         to: process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com',
         subject: `[Blood Hero Contact] ${subject || 'New Visitor Message'} from ${name}`,
         html
@@ -198,9 +274,54 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
   return { success: true };
 };
 
+/**
+ * Diagnostic test email method
+ */
+const sendTestEmail = async (targetEmail) => {
+  if (!isSmtpConfigured()) {
+    return {
+      success: false,
+      message: 'SMTP credentials (EMAIL_USER & EMAIL_PASS) are not configured in your environment.'
+    };
+  }
+
+  const title = 'Test Email from Blood Hero System';
+  const bodyHtml = `
+    <p>Congratulations!</p>
+    <p>Your Nodemailer configuration is working properly with <strong>${isGmailService() ? 'Google Gmail' : 'SMTP Server'}</strong>.</p>
+    <p>Your platform is now fully capable of dispatching verification OTPs and urgent emergency alerts.</p>
+  `;
+
+  const html = getHtmlTemplate({ title, bodyHtml });
+
+  try {
+    const transporter = getTransporter();
+    const info = await transporter.sendMail({
+      from: getFromAddress(),
+      to: targetEmail,
+      subject: '✅ [Blood Hero] Nodemailer Diagnostic Test Email',
+      html
+    });
+    return {
+      success: true,
+      message: `Test email sent successfully to ${targetEmail}`,
+      messageId: info.messageId
+    };
+  } catch (err) {
+    return {
+      success: false,
+      message: `Failed to deliver email: ${err.message}`,
+      error: err.message
+    };
+  }
+};
+
 module.exports = {
   sendOtpEmail,
   sendUrgentBloodAlert,
-  sendContactInquiryEmail
+  sendContactInquiryEmail,
+  sendTestEmail,
+  verifySmtpConnection,
+  isSmtpConfigured
 };
 

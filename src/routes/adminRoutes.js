@@ -6,7 +6,8 @@ const {
   toggleUserSuspension,
   updateUserRole,
   getDonorsAdmin,
-  exportCsv
+  exportCsv,
+  testEmail
 } = require('../controllers/adminController');
 const { protect } = require('../middleware/auth');
 const { requireRole } = require('../middleware/requireRole');
@@ -21,6 +22,7 @@ router.patch('/users/:id/suspend', toggleUserSuspension);
 router.patch('/users/:id/role', updateUserRole);
 router.get('/donors', getDonorsAdmin);
 router.get('/export/:type', exportCsv);
+router.post('/test-email', testEmail);
 
 module.exports = router;
 
