@@ -1,0 +1,26 @@
+const express = require('express');
+const router = express.Router();
+const {
+  getDashboardStats,
+  getUsers,
+  toggleUserSuspension,
+  updateUserRole,
+  getDonorsAdmin,
+  exportCsv
+} = require('../controllers/adminController');
+const { protect } = require('../middleware/auth');
+const { requireRole } = require('../middleware/requireRole');
+
+// All admin routes strictly require authentication and 'admin' role
+router.use(protect);
+router.use(requireRole('admin'));
+
+router.get('/dashboard', getDashboardStats);
+router.get('/users', getUsers);
+router.patch('/users/:id/suspend', toggleUserSuspension);
+router.patch('/users/:id/role', updateUserRole);
+router.get('/donors', getDonorsAdmin);
+router.get('/export/:type', exportCsv);
+
+module.exports = router;
+

@@ -1,0 +1,206 @@
+const nodemailer = require('nodemailer');
+
+// Helper to check if SMTP credentials are provided
+const isSmtpConfigured = () => {
+  return Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
+};
+
+// Create transporter only when configured
+const getTransporter = () => {
+  return nodemailer.createTransport({
+    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+    port: parseInt(process.env.EMAIL_PORT || '587', 10),
+    secure: process.env.EMAIL_PORT === '465',
+    auth: {
+      user: process.env.EMAIL_USER,
+      pass: process.env.EMAIL_PASS
+    }
+  });
+};
+
+/**
+ * Generate modern HTML email template matching the #BB2B29 / #530404 brand
+ */
+const getHtmlTemplate = ({ title, preheader, bodyHtml, ctaText, ctaUrl }) => {
+  return `
+  <!DOCTYPE html>
+  <html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>${title}</title>
+    <style>
+      body { margin: 0; padding: 0; background-color: #FFE8E8; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #2D3748; }
+      .container { max-width: 580px; margin: 30px auto; background-color: #FFFFFF; border-radius: 20px; overflow: hidden; box-shadow: 0 10px 25px rgba(187, 43, 41, 0.08); border: 1px solid #FFE8E8; }
+      .header { background: linear-gradient(135deg, #530404 0%, #BB2B29 100%); padding: 36px 30px; text-align: center; color: #FFFFFF; }
+      .header h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px; }
+      .header p { margin: 8px 0 0 0; font-size: 14px; opacity: 0.9; }
+      .content { padding: 36px 30px; line-height: 1.6; }
+      .otp-box { background: #FFE8E8; border: 2px dashed #BB2B29; border-radius: 14px; text-align: center; padding: 20px; margin: 24px 0; }
+      .otp-code { font-size: 36px; font-weight: 900; letter-spacing: 8px; color: #BB2B29; }
+      .btn { display: inline-block; background-color: #BB2B29; color: #FFFFFF !important; font-weight: 700; text-decoration: none; padding: 14px 28px; border-radius: 50px; text-align: center; margin-top: 15px; }
+      .footer { background-color: #FAF5F5; padding: 20px 30px; text-align: center; font-size: 12px; color: #718096; border-top: 1px solid #FFE8E8; }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <div class="header">
+        <h1>🩸 Blood Hero</h1>
+        <p>Saving Lives, Spreading Smiles</p>
+      </div>
+      <div class="content">
+        <h2>${title}</h2>
+        ${bodyHtml}
+        ${ctaUrl && ctaText ? `<div style="text-align: center;"><a href="${ctaUrl}" class="btn">${ctaText}</a></div>` : ''}
+      </div>
+      <div class="footer">
+        <p>You received this email because you are registered with Blood Hero Organization.</p>
+        <p>&copy; ${new Date().getFullYear()} Blood Hero Organization. All rights reserved.</p>
+      </div>
+    </div>
+  </body>
+  </html>
+  `;
+};
+
+/**
+ * Send OTP Verification Email
+ */
+const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
+  const titles = {
+    VERIFY_EMAIL: 'Verify Your Email Address',
+    LOGIN_2FA: 'Login Verification Code',
+    RESET_PASSWORD: 'Password Reset Code'
+  };
+
+  const title = titles[purpose] || 'Verification Code';
+  const bodyHtml = `
+    <p>Hello,</p>
+    <p>Please use the following 6-digit verification code to complete your action on <strong>Blood Hero</strong>:</p>
+    <div class="otp-box">
+      <div class="otp-code">${otp}</div>
+      <div style="font-size: 13px; color: #530404; margin-top: 6px;">Valid for 10 minutes</div>
+    </div>
+    <p style="font-size: 13px; color: #718096;">If you did not request this verification code, please ignore this email or contact our support team.</p>
+  `;
+
+  const html = getHtmlTemplate({ title, bodyHtml });
+
+  if (isSmtpConfigured()) {
+    try {
+      const transporter = getTransporter();
+      await transporter.sendMail({
+        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        to: email,
+        subject: `[Blood Hero] ${title}: ${otp}`,
+        html
+      });
+      console.log(`📧 Real email sent to ${email} with OTP: ${otp}`);
+      return { success: true };
+    } catch (err) {
+      console.error(`⚠️ Failed to send real email: ${err.message}. Falling back to console log.`);
+    }
+  }
+
+  // Fallback Dev Console Log (ensures dev testing is instant & never blocked)
+  console.log('\n======================================================');
+  console.log(`✉️  [DEV EMAIL DISPATCH]`);
+  console.log(`   To: ${email}`);
+  console.log(`   Purpose: ${purpose}`);
+  console.log(`   👉 OTP CODE: >>> ${otp} <<<`);
+  console.log(`   Expires in 10 minutes`);
+  console.log('======================================================\n');
+
+  return { success: true, devMode: true };
+};
+
+/**
+ * Send Urgent Blood Request Alert to Matching Donors
+ */
+const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
+  const title = `🚨 URGENT: Blood Needed for Patient (${requestDetails.bloodGroup})`;
+  const bodyHtml = `
+    <p>Dear <strong>${donorName}</strong>,</p>
+    <p>An urgent blood request matching your blood group (<strong>${requestDetails.bloodGroup}</strong>) has been posted near you:</p>
+    <ul>
+      <li><strong>Patient:</strong> ${requestDetails.patientName}</li>
+      <li><strong>Blood Group:</strong> ${requestDetails.bloodGroup} (${requestDetails.unitsRequired} Unit(s))</li>
+      <li><strong>Hospital:</strong> ${requestDetails.hospitalName}, ${requestDetails.city}</li>
+      <li><strong>Priority:</strong> <span style="color: #BB2B29; font-weight: bold;">${requestDetails.priority}</span></li>
+      <li><strong>Required By:</strong> ${new Date(requestDetails.requiredDate).toLocaleDateString()}</li>
+    </ul>
+    <p>If you are able and eligible to donate, you could save a life today!</p>
+  `;
+
+  const html = getHtmlTemplate({
+    title,
+    bodyHtml,
+    ctaText: 'View Request Details',
+    ctaUrl: `${process.env.CLIENT_URL || 'http://localhost:5173'}/requests`
+  });
+
+  if (isSmtpConfigured()) {
+    try {
+      const transporter = getTransporter();
+      await transporter.sendMail({
+        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        to: donorEmail,
+        subject: `[Urgent Need] ${requestDetails.bloodGroup} Blood Required at ${requestDetails.hospitalName}`,
+        html
+      });
+      return { success: true };
+    } catch (err) {
+      console.error('Email sending error:', err.message);
+    }
+  }
+
+  console.log(`📧 [DEV EMAIL] Urgent Blood Alert sent to donor ${donorEmail} for ${requestDetails.bloodGroup}`);
+  return { success: true };
+};
+
+/**
+ * Send Contact Inquiry notification to Organization Admin
+ */
+const sendContactInquiryEmail = async ({ name, email, phone, subject, message }) => {
+  const title = `📩 New Inquiry: ${subject || 'General Inquiry'}`;
+  const bodyHtml = `
+    <p>A visitor has submitted a message via the Blood Hero contact form:</p>
+    <ul>
+      <li><strong>Name:</strong> ${name}</li>
+      <li><strong>Email:</strong> ${email}</li>
+      <li><strong>Phone:</strong> ${phone || 'Not provided'}</li>
+      <li><strong>Subject:</strong> ${subject || 'General Inquiry'}</li>
+    </ul>
+    <p><strong>Message:</strong></p>
+    <div style="background: #FFE8E8; padding: 15px; border-radius: 10px; border-left: 4px solid #BB2B29;">
+      ${message.replace(/\n/g, '<br>')}
+    </div>
+  `;
+
+  const html = getHtmlTemplate({ title, bodyHtml });
+
+  if (isSmtpConfigured()) {
+    try {
+      const transporter = getTransporter();
+      await transporter.sendMail({
+        from: process.env.EMAIL_FROM || '"Blood Hero" <no-reply@bloodhero.org>',
+        to: process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com',
+        subject: `[Blood Hero Contact] ${subject || 'New Visitor Message'} from ${name}`,
+        html
+      });
+      return { success: true };
+    } catch (err) {
+      console.error('Email sending error:', err.message);
+    }
+  }
+
+  console.log(`📧 [DEV EMAIL] Contact Inquiry from ${name} (${email}): "${subject}"`);
+  return { success: true };
+};
+
+module.exports = {
+  sendOtpEmail,
+  sendUrgentBloodAlert,
+  sendContactInquiryEmail
+};
+

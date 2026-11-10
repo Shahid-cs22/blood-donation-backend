@@ -1,0 +1,285 @@
+const DonationCamp = require('../models/DonationCamp');
+const CampRegistration = require('../models/CampRegistration');
+const Donor = require('../models/Donor');
+const Notification = require('../models/Notification');
+
+/**
+ * @desc    Get all donation camps
+ * @route   GET /api/camps
+ * @access  Public
+ */
+exports.getCamps = async (req, res, next) => {
+  try {
+    const { status, city, district, page = 1, limit = 12 } = req.query;
+
+    const query = {};
+    if (status && status !== 'All') {
+      query.status = status;
+    } else {
+      query.status = { $in: ['Upcoming', 'Active'] };
+    }
+
+    if (city) query.city = { $regex: new RegExp(city.trim(), 'i') };
+    if (district) query.district = { $regex: new RegExp(district.trim(), 'i') };
+
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = parseInt(limit, 10) || 12;
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await DonationCamp.countDocuments(query);
+    const camps = await DonationCamp.find(query)
+      .sort({ date: 1 })
+      .skip(skip)
+      .limit(limitNum);
+
+    res.status(200).json({
+      success: true,
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
+      camps
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get donation camp by ID
+ * @route   GET /api/camps/:id
+ * @access  Public
+ */
+exports.getCampById = async (req, res, next) => {
+  try {
+    const camp = await DonationCamp.findById(req.params.id);
+    if (!camp) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donation camp not found.'
+      });
+    }
+
+    let isUserRegistered = false;
+    if (req.user) {
+      const registration = await CampRegistration.findOne({
+        campId: camp._id,
+        userId: req.user._id,
+        status: 'Registered'
+      });
+      if (registration) isUserRegistered = true;
+    }
+
+    res.status(200).json({
+      success: true,
+      camp,
+      isUserRegistered
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Register for a Donation Camp
+ * @route   POST /api/camps/:id/register
+ * @access  Private (Verified)
+ */
+exports.registerForCamp = async (req, res, next) => {
+  try {
+    const camp = await DonationCamp.findById(req.params.id);
+    if (!camp) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donation camp not found.'
+      });
+    }
+
+    if (camp.status === 'Completed' || camp.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: `This donation camp is already ${camp.status.toLowerCase()}.`
+      });
+    }
+
+    if (camp.registeredCount >= camp.registrationLimit) {
+      return res.status(400).json({
+        success: false,
+        message: 'Registration full! This camp has reached its capacity limit.'
+      });
+    }
+
+    // Check existing registration
+    const existing = await CampRegistration.findOne({
+      campId: camp._id,
+      userId: req.user._id
+    });
+
+    if (existing && existing.status === 'Registered') {
+      return res.status(400).json({
+        success: false,
+        message: 'You are already registered for this donation camp.'
+      });
+    }
+
+    const donor = await Donor.findOne({ userId: req.user._id });
+
+    if (existing) {
+      existing.status = 'Registered';
+      await existing.save();
+    } else {
+      await CampRegistration.create({
+        campId: camp._id,
+        userId: req.user._id,
+        donorId: donor ? donor._id : null,
+        participantName: req.user.name,
+        participantEmail: req.user.email,
+        participantPhone: req.user.mobileNumber,
+        bloodGroup: donor ? donor.bloodGroup : '',
+        status: 'Registered'
+      });
+    }
+
+    // Increment registered count
+    camp.registeredCount += 1;
+    await camp.save();
+
+    // In-App Notification
+    await Notification.create({
+      recipientId: req.user._id,
+      title: 'Camp Registration Confirmed',
+      message: `You are successfully registered for "${camp.campName}" on ${new Date(camp.date).toLocaleDateString()} at ${camp.venue}.`,
+      type: 'camp',
+      link: '/dashboard'
+    });
+
+    res.status(200).json({
+      success: true,
+      message: `Successfully registered for ${camp.campName}!`,
+      camp
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Cancel Camp Registration
+ * @route   DELETE /api/camps/:id/register
+ * @access  Private
+ */
+exports.cancelCampRegistration = async (req, res, next) => {
+  try {
+    const registration = await CampRegistration.findOne({
+      campId: req.params.id,
+      userId: req.user._id,
+      status: 'Registered'
+    });
+
+    if (!registration) {
+      return res.status(404).json({
+        success: false,
+        message: 'Active camp registration not found.'
+      });
+    }
+
+    registration.status = 'Cancelled';
+    await registration.save();
+
+    // Decrement registered count
+    await DonationCamp.findByIdAndUpdate(req.params.id, {
+      $inc: { registeredCount: -1 }
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Camp registration cancelled.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get Current User's Camp Registrations
+ * @route   GET /api/camps/me/registrations
+ * @access  Private
+ */
+exports.getMyCampRegistrations = async (req, res, next) => {
+  try {
+    const registrations = await CampRegistration.find({
+      userId: req.user._id,
+      status: 'Registered'
+    }).populate('campId');
+
+    res.status(200).json({
+      success: true,
+      count: registrations.length,
+      registrations
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Create Camp (Admin)
+ * @route   POST /api/camps
+ * @access  Private (Admin)
+ */
+exports.createCamp = async (req, res, next) => {
+  try {
+    const camp = await DonationCamp.create(req.body);
+    res.status(201).json({
+      success: true,
+      message: 'Donation camp created successfully.',
+      camp
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update Camp (Admin)
+ * @route   PUT /api/camps/:id
+ * @access  Private (Admin)
+ */
+exports.updateCamp = async (req, res, next) => {
+  try {
+    const camp = await DonationCamp.findByIdAndUpdate(req.params.id, req.body, {
+      new: true,
+      runValidators: true
+    });
+    if (!camp) {
+      return res.status(404).json({ success: false, message: 'Camp not found.' });
+    }
+    res.status(200).json({
+      success: true,
+      message: 'Donation camp updated successfully.',
+      camp
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Delete Camp (Admin)
+ * @route   DELETE /api/camps/:id
+ * @access  Private (Admin)
+ */
+exports.deleteCamp = async (req, res, next) => {
+  try {
+    const camp = await DonationCamp.findByIdAndDelete(req.params.id);
+    if (!camp) {
+      return res.status(404).json({ success: false, message: 'Camp not found.' });
+    }
+    res.status(200).json({
+      success: true,
+      message: 'Donation camp removed successfully.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+

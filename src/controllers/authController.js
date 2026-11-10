@@ -1,0 +1,414 @@
+const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
+const User = require('../models/User');
+const Donor = require('../models/Donor');
+const OTP = require('../models/OTP');
+const { sendOtpEmail } = require('../services/emailService');
+
+// Generate JWT Helper
+const generateToken = (id) => {
+  return jwt.sign({ id }, process.env.JWT_SECRET || 'super_secret_blood_donation_jwt_key_2026_!@#', {
+    expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+  });
+};
+
+// Generate 6-digit numeric OTP
+const generate6DigitOtp = () => {
+  return Math.floor(100000 + Math.random() * 900000).toString();
+};
+
+/**
+ * @desc    Register a new user
+ * @route   POST /api/auth/register
+ * @access  Public
+ */
+exports.register = async (req, res, next) => {
+  try {
+    const { name, email, mobileNumber, password, dateOfBirth, gender, location, termsAgreed } = req.body;
+
+    if (!name || !email || !mobileNumber || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide full name, email, mobile number, and password.'
+      });
+    }
+
+    // Check if user already exists
+    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    if (existingUser) {
+      return res.status(400).json({
+        success: false,
+        message: 'An account with this email address already exists. Please log in.'
+      });
+    }
+
+    // Create user with isEmailVerified: false
+    const user = await User.create({
+      name,
+      email: email.toLowerCase(),
+      mobileNumber,
+      password,
+      dateOfBirth,
+      gender,
+      location: location || {},
+      termsAgreed: termsAgreed !== undefined ? termsAgreed : true,
+      isEmailVerified: false
+    });
+
+    // Generate 6-digit OTP
+    const otpCode = generate6DigitOtp();
+    await OTP.deleteMany({ email: user.email, purpose: 'VERIFY_EMAIL' });
+    await OTP.create({
+      email: user.email,
+      otp: otpCode,
+      purpose: 'VERIFY_EMAIL',
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+    });
+
+    // Send verification email (or terminal fallback)
+    await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+
+    res.status(201).json({
+      success: true,
+      message: 'Account created successfully! A 6-digit verification code has been sent to your email.',
+      email: user.email,
+      userId: user._id
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Verify email with 6-digit OTP
+ * @route   POST /api/auth/verify-email
+ * @access  Public
+ */
+exports.verifyEmail = async (req, res, next) => {
+  try {
+    const { email, otp } = req.body;
+
+    if (!email || !otp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide email and verification code.'
+      });
+    }
+
+    const otpRecord = await OTP.findOne({
+      email: email.toLowerCase(),
+      otp: otp.trim(),
+      purpose: 'VERIFY_EMAIL'
+    });
+
+    if (!otpRecord) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired verification code. Please request a new code.'
+      });
+    }
+
+    // Mark user as verified
+    const user = await User.findOneAndUpdate(
+      { email: email.toLowerCase() },
+      { isEmailVerified: true },
+      { new: true }
+    );
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User account not found.'
+      });
+    }
+
+    // Cleanup OTP
+    await OTP.deleteMany({ email: email.toLowerCase(), purpose: 'VERIFY_EMAIL' });
+
+    // Generate JWT
+    const token = generateToken(user._id);
+
+    // Set cookie
+    res.cookie('token', token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+    });
+
+    const donorProfile = await Donor.findOne({ userId: user._id });
+
+    res.status(200).json({
+      success: true,
+      message: 'Email verified successfully! You are now logged in.',
+      token,
+      user,
+      donorProfile
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    User Login
+ * @route   POST /api/auth/login
+ * @access  Public
+ */
+exports.login = async (req, res, next) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide email and password.'
+      });
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase() });
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid email or password.'
+      });
+    }
+
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is suspended. Please contact platform administration.'
+      });
+    }
+
+    const isMatch = await user.matchPassword(password);
+    if (!isMatch) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid email or password.'
+      });
+    }
+
+    // Check if email is verified
+    if (!user.isEmailVerified) {
+      // Send fresh OTP
+      const otpCode = generate6DigitOtp();
+      await OTP.deleteMany({ email: user.email, purpose: 'VERIFY_EMAIL' });
+      await OTP.create({
+        email: user.email,
+        otp: otpCode,
+        purpose: 'VERIFY_EMAIL',
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+      });
+      await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+
+      return res.status(403).json({
+        success: false,
+        isEmailVerified: false,
+        email: user.email,
+        message: 'Your email is not verified yet. We have sent a new verification code to your email.'
+      });
+    }
+
+    // Generate JWT
+    const token = generateToken(user._id);
+
+    res.cookie('token', token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      maxAge: 7 * 24 * 60 * 60 * 1000
+    });
+
+    const donorProfile = await Donor.findOne({ userId: user._id });
+
+    res.status(200).json({
+      success: true,
+      message: 'Login successful!',
+      token,
+      user,
+      donorProfile
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Resend OTP
+ * @route   POST /api/auth/resend-otp
+ * @access  Public
+ */
+exports.resendOtp = async (req, res, next) => {
+  try {
+    const { email, purpose = 'VERIFY_EMAIL' } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide email address.'
+      });
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase() });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'Account not found with this email.'
+      });
+    }
+
+    const otpCode = generate6DigitOtp();
+    await OTP.deleteMany({ email: user.email, purpose });
+    await OTP.create({
+      email: user.email,
+      otp: otpCode,
+      purpose,
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+    });
+
+    await sendOtpEmail(user.email, otpCode, purpose);
+
+    res.status(200).json({
+      success: true,
+      message: `A fresh verification code has been sent to ${user.email}.`
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Forgot Password - Request Reset OTP
+ * @route   POST /api/auth/forgot-password
+ * @access  Public
+ */
+exports.forgotPassword = async (req, res, next) => {
+  try {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide your email address.'
+      });
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase() });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'No account registered with this email address.'
+      });
+    }
+
+    const otpCode = generate6DigitOtp();
+    await OTP.deleteMany({ email: user.email, purpose: 'RESET_PASSWORD' });
+    await OTP.create({
+      email: user.email,
+      otp: otpCode,
+      purpose: 'RESET_PASSWORD',
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+    });
+
+    await sendOtpEmail(user.email, otpCode, 'RESET_PASSWORD');
+
+    res.status(200).json({
+      success: true,
+      message: 'Password reset code has been sent to your email.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Reset Password with OTP
+ * @route   POST /api/auth/reset-password
+ * @access  Public
+ */
+exports.resetPassword = async (req, res, next) => {
+  try {
+    const { email, otp, newPassword } = req.body;
+
+    if (!email || !otp || !newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide email, OTP code, and new password.'
+      });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'New password must be at least 6 characters.'
+      });
+    }
+
+    const otpRecord = await OTP.findOne({
+      email: email.toLowerCase(),
+      otp: otp.trim(),
+      purpose: 'RESET_PASSWORD'
+    });
+
+    if (!otpRecord) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired password reset code.'
+      });
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase() });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User account not found.'
+      });
+    }
+
+    // Update password (pre-save hook hashes with bcrypt)
+    user.password = newPassword;
+    await user.save();
+
+    await OTP.deleteMany({ email: email.toLowerCase(), purpose: 'RESET_PASSWORD' });
+
+    res.status(200).json({
+      success: true,
+      message: 'Password has been reset successfully! You can now log in with your new password.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get Current Logged In User
+ * @route   GET /api/auth/me
+ * @access  Private
+ */
+exports.getMe = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id);
+    const donorProfile = await Donor.findOne({ userId: req.user._id });
+
+    res.status(200).json({
+      success: true,
+      user,
+      donorProfile
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Logout User / Clear Cookie
+ * @route   POST /api/auth/logout
+ * @access  Private
+ */
+exports.logout = (req, res) => {
+  res.clearCookie('token');
+  res.status(200).json({
+    success: true,
+    message: 'Logged out successfully.'
+  });
+};
+

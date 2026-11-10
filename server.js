@@ -1,0 +1,124 @@
+const express = require('express');
+const dotenv = require('dotenv');
+const cors = require('cors');
+const helmet = require('helmet');
+const cookieParser = require('cookie-parser');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+
+// Load environment variables
+dotenv.config();
+
+const connectDB = require('./src/config/db');
+const errorHandler = require('./src/middleware/errorHandler');
+
+// Route files
+const authRoutes = require('./src/routes/authRoutes');
+const donorRoutes = require('./src/routes/donorRoutes');
+const donationRoutes = require('./src/routes/donationRoutes');
+const bloodRequestRoutes = require('./src/routes/bloodRequestRoutes');
+const campRoutes = require('./src/routes/campRoutes');
+const contactRequestRoutes = require('./src/routes/contactRequestRoutes');
+const notificationRoutes = require('./src/routes/notificationRoutes');
+const adminRoutes = require('./src/routes/adminRoutes');
+const contactRoutes = require('./src/routes/contactRoutes');
+
+// Connect to Database
+connectDB();
+
+const app = express();
+
+// Security HTTP headers
+app.use(helmet());
+
+// CORS configuration
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:5173',
+  process.env.CLIENT_URL
+].filter(Boolean);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (e.g. mobile apps, curl, Postman)
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, true); // Permissive in dev, or can lock to origin in prod
+      }
+    },
+    credentials: true
+  })
+);
+
+// Body parser
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Cookie parser
+app.use(cookieParser());
+
+// Dev logging
+if (process.env.NODE_ENV === 'development') {
+  app.use(morgan('dev'));
+}
+
+// Rate Limiting for Auth routes
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // Limit each IP to 100 requests per 15 minutes
+  message: {
+    success: false,
+    message: 'Too many authentication attempts from this IP. Please try again after 15 minutes.'
+  }
+});
+app.use('/api/auth', authLimiter);
+
+// Health check endpoint
+app.get('/api/health', (req, res) => {
+  res.status(200).json({
+    status: 'healthy',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+    environment: process.env.NODE_ENV
+  });
+});
+
+// Mount routes
+app.use('/api/auth', authRoutes);
+app.use('/api/donors', donorRoutes);
+app.use('/api/donations', donationRoutes);
+app.use('/api/blood-requests', bloodRequestRoutes);
+app.use('/api/camps', campRoutes);
+app.use('/api/contact-requests', contactRequestRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/contact', contactRoutes);
+
+// 404 Handler for undefined routes
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `API endpoint not found: ${req.method} ${req.originalUrl}`
+  });
+});
+
+// Centralized error handling
+app.use(errorHandler);
+
+const PORT = process.env.PORT || 5000;
+
+const server = app.listen(PORT, () => {
+  console.log(`\n🚀 Blood Donation Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
+  console.log(`🌐 Base API URL: http://localhost:${PORT}/api\n`);
+});
+
+// Handle unhandled promise rejections
+process.on('unhandledRejection', (err) => {
+  console.error(`💥 Unhandled Rejection: ${err.message}`);
+});
+
+module.exports = app;
+

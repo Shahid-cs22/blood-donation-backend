@@ -1,0 +1,266 @@
+const User = require('../models/User');
+const Donor = require('../models/Donor');
+const Donation = require('../models/Donation');
+const BloodRequest = require('../models/BloodRequest');
+const DonationCamp = require('../models/DonationCamp');
+
+/**
+ * @desc    Get High-Level Admin Dashboard Statistics & Analytics
+ * @route   GET /api/admin/dashboard
+ * @access  Private (Admin)
+ */
+exports.getDashboardStats = async (req, res, next) => {
+  try {
+    const [
+      totalUsers,
+      totalDonors,
+      totalRequests,
+      totalDonations,
+      pendingRequests,
+      completedDonations,
+      activeDonors,
+      upcomingCamps
+    ] = await Promise.all([
+      User.countDocuments(),
+      Donor.countDocuments(),
+      BloodRequest.countDocuments(),
+      Donation.countDocuments(),
+      BloodRequest.countDocuments({ status: 'Pending' }),
+      Donation.countDocuments({ status: 'Completed' }),
+      Donor.countDocuments({ isAvailable: true, status: 'active' }),
+      DonationCamp.countDocuments({ status: 'Upcoming' })
+    ]);
+
+    // Blood Group Distribution Aggregate
+    const bloodGroupDistribution = await Donor.aggregate([
+      { $group: { _id: '$bloodGroup', count: { $sum: 1 } } },
+      { $sort: { _id: 1 } }
+    ]);
+
+    // Request Status Breakdown
+    const requestStatusBreakdown = await BloodRequest.aggregate([
+      { $group: { _id: '$status', count: { $sum: 1 } } }
+    ]);
+
+    // Recent 5 Requests
+    const recentRequests = await BloodRequest.find()
+      .sort({ createdAt: -1 })
+      .limit(5);
+
+    // Recent 5 Donations
+    const recentDonations = await Donation.find()
+      .sort({ createdAt: -1 })
+      .limit(5);
+
+    res.status(200).json({
+      success: true,
+      stats: {
+        totalUsers,
+        totalDonors,
+        totalRequests,
+        totalDonations,
+        pendingRequests,
+        completedDonations,
+        activeDonors,
+        upcomingCamps
+      },
+      bloodGroupDistribution,
+      requestStatusBreakdown,
+      recentRequests,
+      recentDonations
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get All Registered Users (Admin)
+ * @route   GET /api/admin/users
+ * @access  Private (Admin)
+ */
+exports.getUsers = async (req, res, next) => {
+  try {
+    const { role, isSuspended, search, page = 1, limit = 20 } = req.query;
+
+    const query = {};
+    if (role && role !== 'All') query.role = role;
+    if (isSuspended !== undefined && isSuspended !== '') query.isSuspended = isSuspended === 'true';
+    if (search) {
+      query.$or = [
+        { name: { $regex: new RegExp(search.trim(), 'i') } },
+        { email: { $regex: new RegExp(search.trim(), 'i') } },
+        { mobileNumber: { $regex: new RegExp(search.trim(), 'i') } }
+      ];
+    }
+
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = parseInt(limit, 10) || 20;
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await User.countDocuments(query);
+    const users = await User.find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum);
+
+    res.status(200).json({
+      success: true,
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
+      users
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Toggle User Suspension Status
+ * @route   PATCH /api/admin/users/:id/suspend
+ * @access  Private (Admin)
+ */
+exports.toggleUserSuspension = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    // Protect super admin from self-suspension
+    if (user._id.toString() === req.user._id.toString()) {
+      return res.status(400).json({ success: false, message: 'You cannot suspend your own admin account.' });
+    }
+
+    user.isSuspended = !user.isSuspended;
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: `User account has been ${user.isSuspended ? 'suspended' : 'reactivated'}.`,
+      user
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update User Role (User <-> Admin)
+ * @route   PATCH /api/admin/users/:id/role
+ * @access  Private (Admin)
+ */
+exports.updateUserRole = async (req, res, next) => {
+  try {
+    const { role } = req.body;
+    if (!['user', 'admin'].includes(role)) {
+      return res.status(400).json({ success: false, message: 'Role must be user or admin.' });
+    }
+
+    const user = await User.findByIdAndUpdate(req.params.id, { role }, { new: true });
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `User role updated to ${role}.`,
+      user
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get All Donors (Admin - Unmasked details)
+ * @route   GET /api/admin/donors
+ * @access  Private (Admin)
+ */
+exports.getDonorsAdmin = async (req, res, next) => {
+  try {
+    const { bloodGroup, status, search, page = 1, limit = 20 } = req.query;
+
+    const query = {};
+    if (bloodGroup && bloodGroup !== 'All') query.bloodGroup = bloodGroup;
+    if (status && status !== 'All') query.status = status;
+    if (search) {
+      query.$or = [
+        { name: { $regex: new RegExp(search.trim(), 'i') } },
+        { city: { $regex: new RegExp(search.trim(), 'i') } },
+        { district: { $regex: new RegExp(search.trim(), 'i') } },
+        { email: { $regex: new RegExp(search.trim(), 'i') } }
+      ];
+    }
+
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = parseInt(limit, 10) || 20;
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await Donor.countDocuments(query);
+    const donors = await Donor.find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum);
+
+    res.status(200).json({
+      success: true,
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
+      donors
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Export Records as CSV (Donors, Requests, Donations)
+ * @route   GET /api/admin/export/:type
+ * @access  Private (Admin)
+ */
+exports.exportCsv = async (req, res, next) => {
+  try {
+    const { type } = req.params;
+
+    if (type === 'donors') {
+      const donors = await Donor.find().lean();
+      let csv = 'Name,Blood Group,Age,Gender,Phone,Email,City,District,Available,Total Donations\n';
+      donors.forEach(d => {
+        csv += `"${d.name}","${d.bloodGroup}","${d.age}","${d.gender}","${d.mobileNumber}","${d.email}","${d.city}","${d.district}","${d.isAvailable}","${d.totalDonations}"\n`;
+      });
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="blood_donors.csv"');
+      return res.status(200).send(csv);
+    }
+
+    if (type === 'requests') {
+      const requests = await BloodRequest.find().lean();
+      let csv = 'Request ID,Patient Name,Blood Group,Units,Hospital,City,District,Priority,Status,Contact,Created At\n';
+      requests.forEach(r => {
+        csv += `"${r.requestId}","${r.patientName}","${r.bloodGroup}","${r.unitsRequired}","${r.hospitalName}","${r.city}","${r.district}","${r.priority}","${r.status}","${r.contactNumber}","${new Date(r.createdAt).toISOString()}"\n`;
+      });
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="blood_requests.csv"');
+      return res.status(200).send(csv);
+    }
+
+    if (type === 'donations') {
+      const donations = await Donation.find().lean();
+      let csv = 'Donation ID,Donor Name,Blood Group,Date,Hospital,Location,Type,Units,Status,Certificate\n';
+      donations.forEach(d => {
+        csv += `"${d.donationId}","${d.donorName}","${d.bloodGroup}","${new Date(d.donationDate).toISOString()}","${d.hospitalName}","${d.donationLocation}","${d.donationType}","${d.units}","${d.status}","${d.certificateNumber || 'N/A'}"\n`;
+      });
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="donations.csv"');
+      return res.status(200).send(csv);
+    }
+
+    return res.status(400).json({ success: false, message: 'Invalid export type. Use donors, requests, or donations.' });
+  } catch (error) {
+    next(error);
+  }
+};
+

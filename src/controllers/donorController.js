@@ -1,0 +1,364 @@
+const Donor = require('../models/Donor');
+const User = require('../models/User');
+
+// Helper to calculate age from Date of Birth
+const calculateAge = (dob) => {
+  const birthDate = new Date(dob);
+  const diffMs = Date.now() - birthDate.getTime();
+  const ageDt = new Date(diffMs);
+  return Math.abs(ageDt.getUTCFullYear() - 1970);
+};
+
+// Helper to mask phone number for privacy (+91 9876543210 -> +91 98••••••10)
+const maskPhone = (phone) => {
+  if (!phone || phone.length < 6) return '••••••••••';
+  const first2 = phone.slice(0, 3);
+  const last2 = phone.slice(-2);
+  return `${first2}••••••${last2}`;
+};
+
+// Helper to mask email for privacy (john.doe@gmail.com -> j••••e@gmail.com)
+const maskEmail = (email) => {
+  if (!email || !email.includes('@')) return '••••@••••';
+  const [user, domain] = email.split('@');
+  if (user.length <= 2) return `${user[0]}*@${domain}`;
+  return `${user[0]}${'•'.repeat(user.length - 2)}${user[user.length - 1]}@${domain}`;
+};
+
+/**
+ * @desc    Register as a Blood Donor (1:1 per verified account)
+ * @route   POST /api/donors
+ * @access  Private (Verified)
+ */
+exports.createDonor = async (req, res, next) => {
+  try {
+    // Check if user already has a donor profile
+    const existingDonor = await Donor.findOne({ userId: req.user._id });
+    if (existingDonor) {
+      return res.status(400).json({
+        success: false,
+        message: 'You are already registered as a blood donor. You can manage your donor profile in the dashboard.'
+      });
+    }
+
+    const {
+      bloodGroup,
+      dateOfBirth,
+      gender,
+      mobileNumber,
+      district,
+      city,
+      state,
+      area,
+      lastDonationDate,
+      isAvailable,
+      preferredContact,
+      bio,
+      profileImage
+    } = req.body;
+
+    const dob = dateOfBirth || req.user.dateOfBirth;
+    if (!dob) {
+      return res.status(400).json({
+        success: false,
+        message: 'Date of birth is required to calculate donation eligibility.'
+      });
+    }
+
+    const age = calculateAge(dob);
+    if (age < 18) {
+      return res.status(400).json({
+        success: false,
+        message: `Must be at least 18 years old to register as a donor. Current age: ${age}`
+      });
+    }
+
+    const donor = await Donor.create({
+      userId: req.user._id,
+      name: req.user.name,
+      email: req.user.email,
+      mobileNumber: mobileNumber || req.user.mobileNumber,
+      bloodGroup,
+      dateOfBirth: dob,
+      age,
+      gender: gender || req.user.gender || 'Male',
+      profileImage: profileImage || req.user.avatar || '',
+      state: state || req.user.location?.state || '',
+      district: district || req.user.location?.district || '',
+      city: city || req.user.location?.city || '',
+      area: area || req.user.location?.address || '',
+      lastDonationDate: lastDonationDate || null,
+      isAvailable: isAvailable !== undefined ? isAvailable : true,
+      preferredContact: preferredContact || 'In-App Request',
+      bio: bio || ''
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Congratulations! You have successfully registered as a Blood Hero donor.',
+      donor
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Search and browse donors (Privacy-protected public list)
+ * @route   GET /api/donors
+ * @access  Public
+ */
+exports.getDonors = async (req, res, next) => {
+  try {
+    const { bloodGroup, district, city, state, isAvailable, search, page = 1, limit = 12 } = req.query;
+
+    const query = {
+      status: 'active'
+    };
+
+    if (bloodGroup && bloodGroup !== 'All') {
+      query.bloodGroup = bloodGroup;
+    }
+
+    if (district) {
+      query.district = { $regex: new RegExp(district.trim(), 'i') };
+    }
+
+    if (city) {
+      query.city = { $regex: new RegExp(city.trim(), 'i') };
+    }
+
+    if (state) {
+      query.state = { $regex: new RegExp(state.trim(), 'i') };
+    }
+
+    if (isAvailable !== undefined && isAvailable !== '') {
+      query.isAvailable = isAvailable === 'true';
+    }
+
+    if (search) {
+      query.$or = [
+        { city: { $regex: new RegExp(search.trim(), 'i') } },
+        { district: { $regex: new RegExp(search.trim(), 'i') } },
+        { area: { $regex: new RegExp(search.trim(), 'i') } },
+        { name: { $regex: new RegExp(search.trim(), 'i') } }
+      ];
+    }
+
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = parseInt(limit, 10) || 12;
+    const skip = (pageNum - 1) * limitNum;
+
+    const totalDonors = await Donor.countDocuments(query);
+    const donors = await Donor.find(query)
+      .sort({ isAvailable: -1, lastDonationDate: 1, createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum);
+
+    // Privacy Masking: Do not expose raw phone numbers and full emails publicly
+    const sanitizedDonors = donors.map((d) => {
+      const isOwner = req.user && req.user._id.toString() === d.userId.toString();
+      const isAdmin = req.user && req.user.role === 'admin';
+
+      return {
+        _id: d._id,
+        userId: d.userId,
+        name: d.name,
+        bloodGroup: d.bloodGroup,
+        age: d.age,
+        gender: d.gender,
+        district: d.district,
+        city: d.city,
+        state: d.state,
+        area: d.area,
+        profileImage: d.profileImage,
+        isAvailable: d.isAvailable,
+        lastDonationDate: d.lastDonationDate,
+        totalDonations: d.totalDonations,
+        preferredContact: d.preferredContact,
+        bio: d.bio,
+        createdAt: d.createdAt,
+        // Masked for privacy unless logged in owner or admin
+        mobileNumber: isOwner || isAdmin ? d.mobileNumber : maskPhone(d.mobileNumber),
+        email: isOwner || isAdmin ? d.email : maskEmail(d.email),
+        isMasked: !(isOwner || isAdmin)
+      };
+    });
+
+    res.status(200).json({
+      success: true,
+      total: totalDonors,
+      page: pageNum,
+      pages: Math.ceil(totalDonors / limitNum),
+      donors: sanitizedDonors
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get donor profile by ID
+ * @route   GET /api/donors/:id
+ * @access  Public
+ */
+exports.getDonorById = async (req, res, next) => {
+  try {
+    const donor = await Donor.findById(req.params.id);
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor not found.'
+      });
+    }
+
+    const isOwner = req.user && req.user._id.toString() === donor.userId.toString();
+    const isAdmin = req.user && req.user.role === 'admin';
+
+    const result = {
+      ...donor.toObject(),
+      mobileNumber: isOwner || isAdmin ? donor.mobileNumber : maskPhone(donor.mobileNumber),
+      email: isOwner || isAdmin ? donor.email : maskEmail(donor.email),
+      isMasked: !(isOwner || isAdmin)
+    };
+
+    res.status(200).json({
+      success: true,
+      donor: result
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get My Donor Profile (Owner)
+ * @route   GET /api/donors/me
+ * @access  Private
+ */
+exports.getMyDonorProfile = async (req, res, next) => {
+  try {
+    const donor = await Donor.findOne({ userId: req.user._id });
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        isDonorRegistered: false,
+        message: 'You have not registered as a blood donor yet.'
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      isDonorRegistered: true,
+      donor
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update My Donor Profile (Owner)
+ * @route   PUT /api/donors/me
+ * @access  Private (Verified)
+ */
+exports.updateMyDonorProfile = async (req, res, next) => {
+  try {
+    let donor = await Donor.findOne({ userId: req.user._id });
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor profile not found.'
+      });
+    }
+
+    const {
+      bloodGroup,
+      mobileNumber,
+      district,
+      city,
+      state,
+      area,
+      lastDonationDate,
+      isAvailable,
+      preferredContact,
+      bio,
+      profileImage
+    } = req.body;
+
+    if (bloodGroup) donor.bloodGroup = bloodGroup;
+    if (mobileNumber) donor.mobileNumber = mobileNumber;
+    if (district) donor.district = district;
+    if (city) donor.city = city;
+    if (state !== undefined) donor.state = state;
+    if (area !== undefined) donor.area = area;
+    if (lastDonationDate !== undefined) donor.lastDonationDate = lastDonationDate;
+    if (isAvailable !== undefined) donor.isAvailable = isAvailable;
+    if (preferredContact) donor.preferredContact = preferredContact;
+    if (bio !== undefined) donor.bio = bio;
+    if (profileImage !== undefined) donor.profileImage = profileImage;
+
+    await donor.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Donor profile updated successfully.',
+      donor
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Quick toggle donor availability (1-click toggle)
+ * @route   PATCH /api/donors/me/availability
+ * @access  Private (Verified)
+ */
+exports.toggleAvailability = async (req, res, next) => {
+  try {
+    const donor = await Donor.findOne({ userId: req.user._id });
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor profile not found.'
+      });
+    }
+
+    donor.isAvailable = req.body.isAvailable !== undefined ? req.body.isAvailable : !donor.isAvailable;
+    await donor.save();
+
+    res.status(200).json({
+      success: true,
+      message: `Donation availability set to ${donor.isAvailable ? 'AVAILABLE' : 'UNAVAILABLE'}.`,
+      isAvailable: donor.isAvailable
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Deactivate or Delete My Donor Profile
+ * @route   DELETE /api/donors/me
+ * @access  Private (Verified)
+ */
+exports.deleteMyDonorProfile = async (req, res, next) => {
+  try {
+    const donor = await Donor.findOneAndDelete({ userId: req.user._id });
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor profile not found.'
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Your donor profile has been removed successfully.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
