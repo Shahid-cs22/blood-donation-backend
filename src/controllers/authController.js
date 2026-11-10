@@ -66,13 +66,18 @@ exports.register = async (req, res, next) => {
     });
 
     // Send verification email (or terminal fallback)
-    await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+    const emailResult = await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+    const isDelivered = Boolean(emailResult?.delivered);
 
     res.status(201).json({
       success: true,
-      message: 'Account created successfully! A 6-digit verification code has been sent to your email.',
+      message: isDelivered
+        ? 'Account created successfully! A 6-digit verification code has been sent to your email.'
+        : 'Account created! (SMTP not configured: code logged to terminal console)',
       email: user.email,
-      userId: user._id
+      userId: user._id,
+      emailDelivered: isDelivered,
+      devOtp: !isDelivered ? otpCode : undefined
     });
   } catch (error) {
     next(error);
@@ -199,13 +204,18 @@ exports.login = async (req, res, next) => {
         purpose: 'VERIFY_EMAIL',
         expiresAt: new Date(Date.now() + 10 * 60 * 1000)
       });
-      await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+      const emailResult = await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
+      const isDelivered = Boolean(emailResult?.delivered);
 
       return res.status(403).json({
         success: false,
         isEmailVerified: false,
         email: user.email,
-        message: 'Your email is not verified yet. We have sent a new verification code to your email.'
+        message: isDelivered
+          ? 'Your email is not verified yet. We have sent a new verification code to your email.'
+          : 'Your email is not verified yet. (SMTP unconfigured: code logged to terminal)',
+        emailDelivered: isDelivered,
+        devOtp: !isDelivered ? otpCode : undefined
       });
     }
 
@@ -265,11 +275,16 @@ exports.resendOtp = async (req, res, next) => {
       expiresAt: new Date(Date.now() + 10 * 60 * 1000)
     });
 
-    await sendOtpEmail(user.email, otpCode, purpose);
+    const emailResult = await sendOtpEmail(user.email, otpCode, purpose);
+    const isDelivered = Boolean(emailResult?.delivered);
 
     res.status(200).json({
       success: true,
-      message: `A fresh verification code has been sent to ${user.email}.`
+      message: isDelivered
+        ? `A fresh verification code has been sent to ${user.email}.`
+        : `Fresh code generated (SMTP unconfigured: code logged to terminal).`,
+      emailDelivered: isDelivered,
+      devOtp: !isDelivered ? otpCode : undefined
     });
   } catch (error) {
     next(error);
@@ -309,11 +324,16 @@ exports.forgotPassword = async (req, res, next) => {
       expiresAt: new Date(Date.now() + 10 * 60 * 1000)
     });
 
-    await sendOtpEmail(user.email, otpCode, 'RESET_PASSWORD');
+    const emailResult = await sendOtpEmail(user.email, otpCode, 'RESET_PASSWORD');
+    const isDelivered = Boolean(emailResult?.delivered);
 
     res.status(200).json({
       success: true,
-      message: 'Password reset code has been sent to your email.'
+      message: isDelivered
+        ? 'Password reset code has been sent to your email.'
+        : 'Password reset code generated (SMTP unconfigured: code logged to terminal).',
+      emailDelivered: isDelivered,
+      devOtp: !isDelivered ? otpCode : undefined
     });
   } catch (error) {
     next(error);
