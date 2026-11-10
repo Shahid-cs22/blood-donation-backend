@@ -104,6 +104,32 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Base API & Root welcome handler
+const getApiRootInfo = (req, res) => {
+  res.status(200).json({
+    success: true,
+    name: 'Blood Hero API',
+    version: '1.0.0',
+    status: 'online',
+    message: 'Welcome to Blood Hero - Blood Donation Platform API',
+    endpoints: {
+      health: '/api/health',
+      auth: '/api/auth',
+      donors: '/api/donors',
+      donations: '/api/donations',
+      bloodRequests: '/api/blood-requests',
+      camps: '/api/camps',
+      contact: '/api/contact',
+      notifications: '/api/notifications'
+    },
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString()
+  });
+};
+
+app.get('/', getApiRootInfo);
+app.get('/api', getApiRootInfo);
+
 // Mount routes
 app.use('/api/auth', authRoutes);
 app.use('/api/donors', donorRoutes);
