@@ -159,6 +159,18 @@ const server = app.listen(PORT, () => {
   console.log(`🌐 Base API URL: http://localhost:${PORT}/api\n`);
 });
 
+// Graceful port collision & error handling
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`\n❌ [PORT IN USE] Port ${PORT} is occupied by another process.`);
+    console.error(`👉 Running "npm run clean:ports" will automatically free it.\n`);
+    process.exit(1);
+  } else {
+    console.error('💥 Server error:', err);
+    process.exit(1);
+  }
+});
+
 // Handle unhandled promise rejections
 process.on('unhandledRejection', (err) => {
   console.error(`💥 Unhandled Rejection: ${err.message}`);
