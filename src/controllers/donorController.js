@@ -1,13 +1,7 @@
 const Donor = require('../models/Donor');
 const User = require('../models/User');
 
-// Helper to calculate age from Date of Birth
-const calculateAge = (dob) => {
-  const birthDate = new Date(dob);
-  const diffMs = Date.now() - birthDate.getTime();
-  const ageDt = new Date(diffMs);
-  return Math.abs(ageDt.getUTCFullYear() - 1970);
-};
+const { calculateAge } = require('../services/donorImportService');
 
 // Helper to mask phone number for privacy (+91 9876543210 -> +91 98••••••10)
 const maskPhone = (phone) => {
@@ -19,7 +13,7 @@ const maskPhone = (phone) => {
 
 // Helper to mask email for privacy (john.doe@gmail.com -> j••••e@gmail.com)
 const maskEmail = (email) => {
-  if (!email || !email.includes('@')) return '••••@••••';
+  if (!email || !email.includes('@')) return 'Not Provided';
   const [user, domain] = email.split('@');
   if (user.length <= 2) return `${user[0]}*@${domain}`;
   return `${user[0]}${'•'.repeat(user.length - 2)}${user[user.length - 1]}@${domain}`;
@@ -157,7 +151,7 @@ exports.getDonors = async (req, res, next) => {
 
     // Privacy Masking: Do not expose raw phone numbers and full emails publicly
     const sanitizedDonors = donors.map((d) => {
-      const isOwner = req.user && req.user._id.toString() === d.userId.toString();
+      const isOwner = req.user && d.userId && req.user._id.toString() === d.userId.toString();
       const isAdmin = req.user && req.user.role === 'admin';
 
       return {
@@ -212,7 +206,7 @@ exports.getDonorById = async (req, res, next) => {
       });
     }
 
-    const isOwner = req.user && req.user._id.toString() === donor.userId.toString();
+    const isOwner = req.user && donor.userId && req.user._id.toString() === donor.userId.toString();
     const isAdmin = req.user && req.user.role === 'admin';
 
     const result = {

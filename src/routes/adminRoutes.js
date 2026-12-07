@@ -6,6 +6,7 @@ const {
   toggleUserSuspension,
   updateUserRole,
   getDonorsAdmin,
+  importDonors,
   exportCsv,
   testEmail
 } = require('../controllers/adminController');
@@ -21,6 +22,7 @@ router.get('/users', getUsers);
 router.patch('/users/:id/suspend', toggleUserSuspension);
 router.patch('/users/:id/role', updateUserRole);
 router.get('/donors', getDonorsAdmin);
+router.post('/donors/import', importDonors);
 router.get('/export/:type', exportCsv);
 router.post('/test-email', testEmail);
 

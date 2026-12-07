@@ -1,6 +1,7 @@
 const ContactRequest = require('../models/ContactRequest');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
+const User = require('../models/User');
 
 /**
  * @desc    Submit a Contact Request to a Donor (Privacy workflow)
@@ -27,7 +28,7 @@ exports.createContactRequest = async (req, res, next) => {
     }
 
     // Do not allow requesting own donor profile
-    if (donor.userId.toString() === req.user._id.toString()) {
+    if (donor.userId && donor.userId.toString() === req.user._id.toString()) {
       return res.status(400).json({
         success: false,
         message: 'You cannot request contact with your own donor profile.'
@@ -48,18 +49,36 @@ exports.createContactRequest = async (req, res, next) => {
       status: 'Pending'
     });
 
-    // Notify Donor
-    await Notification.create({
-      recipientId: donor.userId,
-      title: `Contact Request: ${bloodGroupRequired} Blood Needed`,
-      message: `${req.user.name} has requested your direct contact for patient ${patientName} at ${hospitalName}.`,
-      type: 'contact',
-      link: '/dashboard'
-    });
+    if (donor.userId) {
+      // Notify Donor
+      await Notification.create({
+        recipientId: donor.userId,
+        title: `Contact Request: ${bloodGroupRequired} Blood Needed`,
+        message: `${req.user.name} has requested your direct contact for patient ${patientName} at ${hospitalName}.`,
+        type: 'contact',
+        link: '/dashboard'
+      });
+    } else {
+      // Directory donor without a linked user account: notify admin coordinators
+      const admins = await User.find({ role: 'admin' }).select('_id');
+      await Promise.all(
+        admins.map((admin) =>
+          Notification.create({
+            recipientId: admin._id,
+            title: `Directory Donor Contact Request: ${bloodGroupRequired}`,
+            message: `${req.user.name} requested contact with directory donor ${donor.name} (${donor.mobileNumber}) for patient ${patientName} at ${hospitalName}.`,
+            type: 'contact',
+            link: '/admin'
+          })
+        )
+      );
+    }
 
     res.status(201).json({
       success: true,
-      message: 'Contact request sent to donor! You will be notified when they accept.',
+      message: donor.userId
+        ? 'Contact request sent to donor! You will be notified when they accept.'
+        : 'Contact request submitted! Our admin coordination team has been notified to connect you with this directory donor.',
       contactRequest: contactReq
     });
   } catch (error) {

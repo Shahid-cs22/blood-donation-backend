@@ -4,6 +4,7 @@ const Donation = require('../models/Donation');
 const BloodRequest = require('../models/BloodRequest');
 const DonationCamp = require('../models/DonationCamp');
 const { sendTestEmail } = require('../services/emailService');
+const { importDonorsFromPayload } = require('../services/donorImportService');
 
 /**
  * @desc    Get High-Level Admin Dashboard Statistics & Analytics
@@ -230,7 +231,7 @@ exports.exportCsv = async (req, res, next) => {
       const donors = await Donor.find().lean();
       let csv = 'Name,Blood Group,Age,Gender,Phone,Email,City,District,Available,Total Donations\n';
       donors.forEach(d => {
-        csv += `"${d.name}","${d.bloodGroup}","${d.age}","${d.gender}","${d.mobileNumber}","${d.email}","${d.city}","${d.district}","${d.isAvailable}","${d.totalDonations}"\n`;
+        csv += `"${d.name}","${d.bloodGroup}","${d.age}","${d.gender}","${d.mobileNumber}","${d.email || 'Not Provided'}","${d.city}","${d.district}","${d.isAvailable}","${d.totalDonations}"\n`;
       });
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="blood_donors.csv"');
@@ -293,6 +294,40 @@ exports.testEmail = async (req, res, next) => {
       success: true,
       message: result.message,
       messageId: result.messageId
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Import Donors from Firebase RTDB JSON export or array payload
+ * @route   POST /api/admin/donors/import
+ * @access  Private (Admin)
+ */
+exports.importDonors = async (req, res, next) => {
+  try {
+    const payload = req.body;
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid JSON payload. Expected a donor object or array.'
+      });
+    }
+
+    const summary = await importDonorsFromPayload(payload);
+    if (summary.totalProcessed === 0) {
+      return res.status(400).json({
+        success: false,
+        message: summary.errors[0]?.error || 'No donor records found in payload.',
+        summary
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Import complete: ${summary.created} created, ${summary.updated} updated, ${summary.skipped} skipped.`,
+      summary
     });
   } catch (error) {
     next(error);

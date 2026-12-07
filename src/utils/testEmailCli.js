@@ -16,7 +16,9 @@ async function runTest() {
   const user = (process.env.EMAIL_USER || '').trim();
   const pass = (process.env.EMAIL_PASS || '').trim();
 
-  console.log(`- EMAIL_SERVICE: ${process.env.EMAIL_SERVICE || 'gmail'}`);
+  console.log(`- EMAIL_HOST:    ${process.env.EMAIL_HOST || '(auto)'}`);
+  console.log(`- EMAIL_PORT:    ${process.env.EMAIL_PORT || '587'}`);
+  console.log(`- EMAIL_SECURE:  ${process.env.EMAIL_SECURE ?? 'false'}`);
   console.log(`- EMAIL_USER:    ${user || '(not configured - empty)'}`);
   console.log(`- EMAIL_PASS:    ${pass ? '•••••••••••••••• (' + pass.replace(/\s+/g, '').length + ' characters)' : '(not configured - empty)'}`);
   console.log(`- EMAIL_FROM:    ${process.env.EMAIL_FROM || 'Default'}\n`);
@@ -57,3 +59,4 @@ runTest().catch(err => {
   console.error('Unexpected error:', err);
   process.exit(1);
 });
+

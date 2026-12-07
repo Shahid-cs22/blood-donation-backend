@@ -19,13 +19,35 @@ const isSmtpConfigured = () => {
   return Boolean(getCleanEmailUser() && getCleanEmailPass());
 };
 
-// Create transporter
-const getTransporter = () => {
+// Build Nodemailer transport configuration from environment variables
+const getSmtpTransportConfig = () => {
   const user = getCleanEmailUser();
   const pass = getCleanEmailPass();
+  const host = (process.env.EMAIL_HOST || '').trim();
+
+  if (host) {
+    const port = parseInt(process.env.EMAIL_PORT || '587', 10);
+    const hasExplicitSecure = process.env.EMAIL_SECURE !== undefined && process.env.EMAIL_SECURE.trim() !== '';
+    const secure = hasExplicitSecure
+      ? process.env.EMAIL_SECURE.trim().toLowerCase() === 'true'
+      : port === 465;
+
+    return {
+      host,
+      port,
+      secure,
+      auth: {
+        user,
+        pass
+      },
+      tls: {
+        rejectUnauthorized: false
+      }
+    };
+  }
 
   if (isGmailService()) {
-    return nodemailer.createTransport({
+    return {
       service: 'gmail',
       auth: {
         user,
@@ -34,14 +56,16 @@ const getTransporter = () => {
       tls: {
         rejectUnauthorized: false
       }
-    });
+    };
   }
 
-  // Generic SMTP transporter (SendGrid, Mailgun, Brevo, AWS SES)
-  return nodemailer.createTransport({
-    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
-    port: parseInt(process.env.EMAIL_PORT || '587', 10),
-    secure: process.env.EMAIL_PORT === '465',
+  // Generic SMTP fallback
+  const port = parseInt(process.env.EMAIL_PORT || '587', 10);
+  const hasExplicitSecure = process.env.EMAIL_SECURE !== undefined && process.env.EMAIL_SECURE.trim() !== '';
+  return {
+    host: 'smtp.gmail.com',
+    port,
+    secure: hasExplicitSecure ? process.env.EMAIL_SECURE.trim().toLowerCase() === 'true' : port === 465,
     auth: {
       user,
       pass
@@ -49,7 +73,12 @@ const getTransporter = () => {
     tls: {
       rejectUnauthorized: false
     }
-  });
+  };
+};
+
+// Create transporter
+const getTransporter = () => {
+  return nodemailer.createTransport(getSmtpTransportConfig());
 };
 
 const getFromAddress = () => {
@@ -73,9 +102,11 @@ const verifySmtpConnection = async () => {
   }
 
   try {
-    const transporter = getTransporter();
+    const config = getSmtpTransportConfig();
+    const transporter = nodemailer.createTransport(config);
     await transporter.verify();
-    console.log(`✅ [SMTP Connected] Ready to send live emails via ${isGmailService() ? 'Gmail' : (process.env.EMAIL_HOST || 'SMTP')} as ${getCleanEmailUser()}`);
+    const endpointLabel = config.host ? `${config.host}:${config.port}` : 'Gmail';
+    console.log(`✅ [SMTP Connected] Ready to send live emails via ${endpointLabel} as ${getCleanEmailUser()}`);
     return { configured: true, status: 'connected' };
   } catch (err) {
     console.error('\n⚠️  [SMTP Error Diagnostics]:', err.message);
@@ -322,6 +353,7 @@ module.exports = {
   sendContactInquiryEmail,
   sendTestEmail,
   verifySmtpConnection,
-  isSmtpConfigured
+  isSmtpConfigured,
+  getSmtpTransportConfig
 };
 

@@ -2,21 +2,23 @@
  * Blood Compatibility Logic
  */
 const COMPATIBLE_DONORS_FOR_RECIPIENT = {
-  'A+': ['A+', 'A-', 'O+', 'O-'],
+  'A+': ['A+', 'A1+', 'A-', 'O+', 'O-'],
+  'A1+': ['A1+', 'A+', 'A-', 'O+', 'O-'],
   'A-': ['A-', 'O-'],
   'B+': ['B+', 'B-', 'O+', 'O-'],
   'B-': ['B-', 'O-'],
-  'AB+': ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'], // Universal Recipient
+  'AB+': ['A+', 'A1+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'], // Universal Recipient
   'AB-': ['AB-', 'A-', 'B-', 'O-'],
   'O+': ['O+', 'O-'],
   'O-': ['O-'] // Universal Donor
 };
 
 const CAN_DONATE_TO = {
-  'O-': ['O-', 'O+', 'A-', 'A+', 'B-', 'B+', 'AB-', 'AB+'],
-  'O+': ['O+', 'A+', 'B+', 'AB+'],
-  'A-': ['A-', 'A+', 'AB-', 'AB+'],
-  'A+': ['A+', 'AB+'],
+  'O-': ['O-', 'O+', 'A-', 'A+', 'A1+', 'B-', 'B+', 'AB-', 'AB+'],
+  'O+': ['O+', 'A+', 'A1+', 'B+', 'AB+'],
+  'A-': ['A-', 'A+', 'A1+', 'AB-', 'AB+'],
+  'A+': ['A+', 'A1+', 'AB+'],
+  'A1+': ['A1+', 'A+', 'AB+'],
   'B-': ['B-', 'B+', 'AB-', 'AB+'],
   'B+': ['B+', 'AB+'],
   'AB-': ['AB-', 'AB+'],

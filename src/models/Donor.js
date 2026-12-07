@@ -5,8 +5,15 @@ const donorSchema = new mongoose.Schema(
     userId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      required: true,
-      unique: true // Strictly enforces 1 User -> 1 Donor Profile
+      required: false
+    },
+    externalId: {
+      type: String,
+      trim: true
+    },
+    source: {
+      type: String,
+      default: 'app'
     },
     name: {
       type: String,
@@ -15,9 +22,10 @@ const donorSchema = new mongoose.Schema(
     },
     email: {
       type: String,
-      required: true,
+      required: false,
       trim: true,
-      lowercase: true
+      lowercase: true,
+      default: ''
     },
     mobileNumber: {
       type: String,
@@ -27,7 +35,7 @@ const donorSchema = new mongoose.Schema(
     bloodGroup: {
       type: String,
       required: [true, 'Please select a blood group'],
-      enum: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
+      enum: ['A+', 'A-', 'A1+', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
     },
     dateOfBirth: {
       type: Date,
@@ -41,8 +49,8 @@ const donorSchema = new mongoose.Schema(
     },
     gender: {
       type: String,
-      enum: ['Male', 'Female', 'Other'],
-      required: true
+      enum: ['Male', 'Female', 'Other', 'Not Specified'],
+      default: 'Not Specified'
     },
     profileImage: {
       type: String,
@@ -102,7 +110,15 @@ const donorSchema = new mongoose.Schema(
   }
 );
 
-// Compound indexes for performant donor search
+// Compound & partial unique indexes for performant donor search and directory imports
+donorSchema.index(
+  { userId: 1 },
+  { unique: true, partialFilterExpression: { userId: { $type: 'objectId' } } }
+);
+donorSchema.index(
+  { externalId: 1 },
+  { unique: true, partialFilterExpression: { externalId: { $type: 'string' } } }
+);
 donorSchema.index({ bloodGroup: 1, isAvailable: 1, status: 1 });
 donorSchema.index({ district: 1, bloodGroup: 1 });
 donorSchema.index({ city: 1, bloodGroup: 1 });

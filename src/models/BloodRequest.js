@@ -25,7 +25,7 @@ const bloodRequestSchema = new mongoose.Schema(
     bloodGroup: {
       type: String,
       required: [true, 'Please select required blood group'],
-      enum: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
+      enum: ['A+', 'A-', 'A1+', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
     },
     unitsRequired: {
       type: Number,

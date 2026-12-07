@@ -90,18 +90,22 @@ exports.createRequest = async (req, res, next) => {
     // Notify matching donors (async background alerts)
     for (const donor of matchedDonors) {
       try {
-        await Notification.create({
-          recipientId: donor.userId,
-          title: `🚨 Urgent: ${bloodGroup} Blood Needed`,
-          message: `Patient ${patientName} urgently needs ${unitsRequired} unit(s) of ${bloodGroup} at ${hospitalName}, ${city}.`,
-          type: 'request',
-          link: '/requests'
-        });
+        if (donor.userId) {
+          await Notification.create({
+            recipientId: donor.userId,
+            title: `🚨 Urgent: ${bloodGroup} Blood Needed`,
+            message: `Patient ${patientName} urgently needs ${unitsRequired} unit(s) of ${bloodGroup} at ${hospitalName}, ${city}.`,
+            type: 'request',
+            link: '/requests'
+          });
+        }
 
-        // Email alert to donor
-        sendUrgentBloodAlert(donor.email, donor.name, bloodRequest).catch(err => {
-          console.error(`Email dispatch error for donor ${donor.email}:`, err.message);
-        });
+        // Email alert to donor when a valid email exists
+        if (donor.email && donor.email.includes('@')) {
+          sendUrgentBloodAlert(donor.email, donor.name, bloodRequest).catch(err => {
+            console.error(`Email dispatch error for donor ${donor.email}:`, err.message);
+          });
+        }
       } catch (err) {
         console.error('Notification error:', err.message);
       }

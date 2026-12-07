@@ -25,7 +25,7 @@ const donationSchema = new mongoose.Schema(
     bloodGroup: {
       type: String,
       required: true,
-      enum: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
+      enum: ['A+', 'A-', 'A1+', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']
     },
     donationDate: {
       type: Date,
