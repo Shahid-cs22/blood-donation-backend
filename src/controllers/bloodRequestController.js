@@ -179,12 +179,29 @@ exports.getAllRequests = async (req, res, next) => {
     const limitNum = parseInt(limit, 10) || 12;
     const skip = (pageNum - 1) * limitNum;
 
-    // Prioritize Critical, Urgent, then Normal, newest first
+    // Prioritize Critical -> Urgent -> Normal, newest first
     const total = await BloodRequest.countDocuments(query);
-    const requests = await BloodRequest.find(query)
-      .sort({ priority: 1, createdAt: -1 })
-      .skip(skip)
-      .limit(limitNum);
+    const requests = await BloodRequest.aggregate([
+      { $match: query },
+      {
+        $addFields: {
+          priorityWeight: {
+            $switch: {
+              branches: [
+                { case: { $eq: ['$priority', 'Critical'] }, then: 1 },
+                { case: { $eq: ['$priority', 'Urgent'] }, then: 2 },
+                { case: { $eq: ['$priority', 'Normal'] }, then: 3 }
+              ],
+              default: 4
+            }
+          }
+        }
+      },
+      { $sort: { priorityWeight: 1, createdAt: -1 } },
+      { $skip: skip },
+      { $limit: limitNum },
+      { $project: { priorityWeight: 0 } }
+    ]);
 
     res.status(200).json({
       success: true,

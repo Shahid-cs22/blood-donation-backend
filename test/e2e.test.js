@@ -1,29 +1,43 @@
 const http = require('http');
+const assert = require('node:assert');
+const path = require('path');
+const mongoose = require('mongoose');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
-const request = (method, path, body = null, token = null) => {
+const User = require('../src/models/User');
+const Donor = require('../src/models/Donor');
+const Donation = require('../src/models/Donation');
+const BloodRequest = require('../src/models/BloodRequest');
+const DonationCamp = require('../src/models/DonationCamp');
+const CampRegistration = require('../src/models/CampRegistration');
+const ContactRequest = require('../src/models/ContactRequest');
+const Notification = require('../src/models/Notification');
+const OTP = require('../src/models/OTP');
+
+const PORT = process.env.PORT || 5000;
+
+const request = (method, urlPath, body = null, token = null) => {
   return new Promise((resolve, reject) => {
     const dataString = body ? JSON.stringify(body) : '';
-    const headers = {
-      'Content-Type': 'application/json'
-    };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (dataString) headers['Content-Length'] = Buffer.byteLength(dataString);
 
     const req = http.request(
       {
-        hostname: 'localhost',
-        port: 5000,
-        path,
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: urlPath,
         method,
         headers
       },
       (res) => {
         let resData = '';
-        res.on('data', chunk => resData += chunk);
+        res.on('data', (chunk) => (resData += chunk));
         res.on('end', () => {
           try {
             resolve({ status: res.statusCode, data: JSON.parse(resData) });
-          } catch (e) {
+          } catch {
             resolve({ status: res.statusCode, raw: resData });
           }
         });
@@ -36,43 +50,231 @@ const request = (method, path, body = null, token = null) => {
 };
 
 async function runE2ETests() {
-  await new Promise(r => setTimeout(r, 2000));
-  console.log('🧪 Starting End-to-End Tests for Clean Admin & Production State...');
+  console.log('🧪 Starting Full End-to-End Blood Hero Workflow Tests...\n');
 
-  const testEmail = process.env.ADMIN_INITIAL_EMAIL || 'moh.shahid2004@gmail.com';
-  const testPassword = process.env.ADMIN_INITIAL_PASSWORD || 'shahidrt@ety';
+  const testEmail = `e2e_user_${Date.now()}@example.com`;
+  const testPassword = 'TestPassword@123';
+  let createdUserId = null;
+  let createdDonorId = null;
+  let createdRequestId = null;
+  let createdDonationId = null;
+  let createdCampId = null;
+  let directoryDonor = null;
 
-  // 1. Admin Login with configured credentials
-  const adminLogin = await request('POST', '/api/auth/login', {
-    email: testEmail,
-    password: testPassword
-  });
-  console.log(`1. Admin Login (${testEmail}):`, adminLogin.status === 200 ? '✅ Passed' : '❌ Failed', adminLogin.data?.message);
-  const adminToken = adminLogin.data?.token;
+  await mongoose.connect(process.env.MONGODB_URI);
 
-  // 2. Admin Dashboard Stats
-  const adminStats = await request('GET', '/api/admin/dashboard', null, adminToken);
-  console.log('2. Admin Dashboard Access:', adminStats.status === 200 ? '✅ Passed' : '❌ Failed', `Total Users: ${adminStats.data?.stats?.totalUsers}`);
+  try {
+    // 1. Health & MongoDB connectivity
+    const health = await request('GET', '/api/health');
+    assert.strictEqual(health.status, 200, 'Health endpoint should return 200');
+    assert.strictEqual(health.data.database, 'connected', 'Database must be connected');
+    console.log('1. Health & MongoDB Connectivity: ✅ Passed');
 
-  // 3. Verify Clean Database State (No dummy data)
-  const donorsRes = await request('GET', '/api/donors');
-  console.log('3. Clean Donors Directory (Expect 0 sample donors):', donorsRes.data?.total === 0 ? '✅ Passed (Clean State)' : '❌ Failed', `Total: ${donorsRes.data?.total}`);
+    // 2. Admin Login & Dashboard Analytics
+    const adminEmail = process.env.ADMIN_INITIAL_EMAIL || 'moh.shahid2004@gmail.com';
+    const adminPassword = process.env.ADMIN_INITIAL_PASSWORD || 'shahidrt@ety';
+    const adminLogin = await request('POST', '/api/auth/login', {
+      email: adminEmail,
+      password: adminPassword
+    });
+    assert.strictEqual(adminLogin.status, 200, `Admin login failed: ${adminLogin.data?.message}`);
+    assert.strictEqual(adminLogin.data.user.role, 'admin', 'Admin account must have role=admin');
+    const adminToken = adminLogin.data.token;
+    console.log(`2. Admin Login (${adminEmail}): ✅ Passed`);
 
-  const requestsRes = await request('GET', '/api/blood-requests');
-  console.log('4. Clean Requests Feed (Expect 0 sample requests):', requestsRes.data?.total === 0 ? '✅ Passed (Clean State)' : '❌ Failed', `Total: ${requestsRes.data?.total}`);
+    const adminStats = await request('GET', '/api/admin/dashboard', null, adminToken);
+    assert.strictEqual(adminStats.status, 200);
+    assert.ok(adminStats.data.stats.totalDonors >= 20, 'Should include the 20 imported donors');
+    console.log(`3. Admin Dashboard Stats (Donors: ${adminStats.data.stats.totalDonors}): ✅ Passed`);
 
-  const campsRes = await request('GET', '/api/camps');
-  console.log('5. Clean Camps Directory (Expect 0 sample camps):', campsRes.data?.total === 0 ? '✅ Passed (Clean State)' : '❌ Failed', `Total: ${campsRes.data?.total}`);
+    const csvExport = await request('GET', '/api/admin/export/donors', null, adminToken);
+    assert.strictEqual(csvExport.status, 200);
+    assert.ok(csvExport.raw && csvExport.raw.includes('Name,Blood Group'), 'CSV header missing');
+    console.log('4. Authenticated Admin CSV Export: ✅ Passed');
 
-  // 6. Admin CSV Export
-  const csvExport = await request('GET', '/api/admin/export/donors', null, adminToken);
-  console.log('6. Admin CSV Export:', csvExport.status === 200 ? '✅ Passed' : '❌ Failed');
+    // 3. Public Donor Directory & A1+ filter
+    const allDonors = await request('GET', '/api/donors');
+    assert.strictEqual(allDonors.status, 200);
+    assert.ok(allDonors.data.total >= 17, 'Should return available donors');
 
-  console.log('\n🎉 ALL PRODUCTION & ADMIN CREDENTIAL TESTS PASSED!');
-  process.exit(0);
+    const a1PlusDonors = await request('GET', '/api/donors?bloodGroup=A1%2B');
+    assert.strictEqual(a1PlusDonors.status, 200);
+    assert.ok(a1PlusDonors.data.total >= 1, 'Should find A1+ available donor(s)');
+
+    const unavailableIncluded = await request('GET', '/api/donors?bloodGroup=A1%2B&isAvailable=');
+    assert.strictEqual(unavailableIncluded.status, 200);
+    assert.ok(unavailableIncluded.data.total >= 2, 'Should find both available & unavailable A1+ donors');
+    console.log('5. Public Donor Directory & A1+ Filtering: ✅ Passed');
+
+    // 4. User Signup -> OTP Verification -> Login
+    const regRes = await request('POST', '/api/auth/register', {
+      name: 'E2E Test User',
+      email: testEmail,
+      mobileNumber: '9876543210',
+      password: testPassword,
+      dateOfBirth: '1999-05-15',
+      gender: 'Prefer not to say',
+      location: { state: 'Tamil Nadu', district: 'Kanyakumari', city: 'Nagercoil' }
+    });
+    assert.strictEqual(regRes.status, 201, `Register failed: ${regRes.data?.message}`);
+    createdUserId = regRes.data.userId;
+
+    const otpDoc = await OTP.findOne({ email: testEmail, purpose: 'VERIFY_EMAIL' }).lean();
+    assert.ok(otpDoc && otpDoc.otp, 'OTP record must exist in MongoDB');
+
+    const verifyRes = await request('POST', '/api/auth/verify-email', {
+      email: testEmail,
+      otp: otpDoc.otp
+    });
+    assert.strictEqual(verifyRes.status, 200, `Verify OTP failed: ${verifyRes.data?.message}`);
+    const userToken = verifyRes.data.token;
+    assert.ok(userToken, 'JWT token must be issued after verification');
+    console.log('6. Signup & OTP Email Verification: ✅ Passed');
+
+    // 5. Donor Enrollment (including Prefer not to say normalization & A1+)
+    const donorRes = await request(
+      'POST',
+      '/api/donors',
+      {
+        bloodGroup: 'A1+',
+        dateOfBirth: '1999-05-15',
+        district: 'Kanyakumari',
+        city: 'Nagercoil',
+        bio: 'E2E test donor'
+      },
+      userToken
+    );
+    assert.strictEqual(donorRes.status, 201, `Donor registration failed: ${donorRes.data?.message}`);
+    assert.strictEqual(donorRes.data.donor.gender, 'Not Specified');
+    createdDonorId = donorRes.data.donor._id;
+    console.log('7. Donor Profile Enrollment (A1+ & Gender Normalization): ✅ Passed');
+
+    // 6. Create Blood Request & Auto-Match
+    const reqRes = await request(
+      'POST',
+      '/api/blood-requests',
+      {
+        patientName: 'E2E Patient',
+        bloodGroup: 'A+',
+        unitsRequired: 1,
+        hospitalName: 'Kanyakumari Medical Center',
+        hospitalLocation: 'Nagercoil',
+        district: 'Kanyakumari',
+        city: 'Nagercoil',
+        requiredDate: new Date(Date.now() + 86400000).toISOString().split('T')[0],
+        contactPerson: 'Test Attender',
+        contactNumber: '9876543210',
+        emergencyDescription: 'E2E automated verification request',
+        priority: 'Urgent'
+      },
+      userToken
+    );
+    assert.strictEqual(reqRes.status, 201, `Blood request failed: ${reqRes.data?.message}`);
+    assert.ok(reqRes.data.matchedDonorsCount >= 1, 'Should auto-match compatible donors');
+    createdRequestId = reqRes.data.bloodRequest._id;
+    console.log(`8. Blood Request Creation & Smart Matching (${reqRes.data.matchedDonorsCount} matched): ✅ Passed`);
+
+    // 7. Schedule Donation & Complete with Certificate
+    const donRes = await request(
+      'POST',
+      '/api/donations',
+      {
+        bloodGroup: 'A1+',
+        donationDate: new Date().toISOString().split('T')[0],
+        donationLocation: 'Nagercoil',
+        hospitalName: 'City Blood Bank'
+      },
+      userToken
+    );
+    assert.strictEqual(donRes.status, 201, `Schedule donation failed: ${donRes.data?.message}`);
+    createdDonationId = donRes.data.donation._id;
+
+    const completeRes = await request(
+      'PATCH',
+      `/api/donations/${createdDonationId}/status`,
+      { status: 'Completed' },
+      adminToken
+    );
+    assert.strictEqual(completeRes.status, 200);
+    assert.ok(completeRes.data.donation.certificateNumber.startsWith('CERT-'), 'Certificate should be generated');
+    console.log('9. Donation Scheduling & Completion Certificate: ✅ Passed');
+
+    // 8. Contact Request against Imported Directory Donor without userId
+    directoryDonor = await Donor.findOne({ source: 'firebase-rtdb', userId: { $exists: false } }).lean();
+    assert.ok(directoryDonor, 'Imported directory donor without userId should exist');
+    const crRes = await request(
+      'POST',
+      '/api/contact-requests',
+      {
+        donorId: directoryDonor._id,
+        patientName: 'E2E Contact Patient',
+        bloodGroupRequired: directoryDonor.bloodGroup,
+        hospitalName: 'Nagercoil GH',
+        urgency: 'Urgent',
+        message: 'E2E verification inquiry'
+      },
+      userToken
+    );
+    assert.strictEqual(crRes.status, 201, `Directory donor contact request failed: ${crRes.data?.message}`);
+    console.log('10. Contact Request for Directory Donor (Null-safe userId): ✅ Passed');
+
+    // 9. Camp Creation (Admin) & User Registration / Cancellation
+    const campRes = await request(
+      'POST',
+      '/api/camps',
+      {
+        campName: 'E2E Verification Camp',
+        description: 'Automated test drive',
+        date: new Date(Date.now() + 7 * 86400000).toISOString(),
+        startTime: '09:00 AM',
+        endTime: '04:00 PM',
+        venue: 'Community Hall',
+        address: 'Main Road',
+        city: 'Nagercoil',
+        district: 'Kanyakumari',
+        organizer: 'Blood Hero E2E',
+        contactPhone: '9876543210',
+        registrationLimit: 50
+      },
+      adminToken
+    );
+    assert.strictEqual(campRes.status, 201, `Camp creation failed: ${campRes.data?.message}`);
+    createdCampId = campRes.data.camp._id;
+
+    const campReg = await request('POST', `/api/camps/${createdCampId}/register`, {}, userToken);
+    assert.strictEqual(campReg.status, 200, `Camp registration failed: ${campReg.data?.message}`);
+
+    const campCancel = await request('DELETE', `/api/camps/${createdCampId}/register`, null, userToken);
+    assert.strictEqual(campCancel.status, 200);
+    console.log('11. Camp Creation, Registration & Cancellation: ✅ Passed');
+
+    console.log('\n🎉 ALL 11 END-TO-END WORKFLOW TESTS PASSED!');
+  } finally {
+    // Clean up all test records so production DB stays pristine
+    if (createdUserId) {
+      await Notification.deleteMany({ recipientId: createdUserId });
+      await ContactRequest.deleteMany({ requesterId: createdUserId });
+    }
+    if (directoryDonor) {
+      await Notification.deleteMany({
+        type: 'contact',
+        message: new RegExp(directoryDonor.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      });
+    }
+    if (createdCampId) {
+      await CampRegistration.deleteMany({ campId: createdCampId });
+      await DonationCamp.findByIdAndDelete(createdCampId);
+    }
+    if (createdDonationId) await Donation.findByIdAndDelete(createdDonationId);
+    if (createdRequestId) await BloodRequest.findByIdAndDelete(createdRequestId);
+    if (createdDonorId) await Donor.findByIdAndDelete(createdDonorId);
+    if (createdUserId) await User.findByIdAndDelete(createdUserId);
+    await OTP.deleteMany({ email: testEmail });
+    await mongoose.disconnect();
+  }
 }
 
-runE2ETests().catch(err => {
-  console.error('E2E Test Failed:', err);
+runE2ETests().catch((err) => {
+  console.error('❌ E2E Test Failed:', err);
   process.exit(1);
 });

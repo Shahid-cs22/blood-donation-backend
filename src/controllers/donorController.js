@@ -1,7 +1,7 @@
 const Donor = require('../models/Donor');
 const User = require('../models/User');
 
-const { calculateAge } = require('../services/donorImportService');
+const { calculateAge, normalizeDonorGender } = require('../services/donorImportService');
 
 // Helper to mask phone number for privacy (+91 9876543210 -> +91 98••••••10)
 const maskPhone = (phone) => {
@@ -75,7 +75,7 @@ exports.createDonor = async (req, res, next) => {
       bloodGroup,
       dateOfBirth: dob,
       age,
-      gender: gender || req.user.gender || 'Male',
+      gender: normalizeDonorGender(gender || req.user.gender),
       profileImage: profileImage || req.user.avatar || '',
       state: state || req.user.location?.state || '',
       district: district || req.user.location?.district || '',

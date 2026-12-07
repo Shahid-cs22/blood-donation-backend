@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const Donation = require('../models/Donation');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
+const { calculateAge, normalizeDonorGender } = require('../services/donorImportService');
 
 // Helper to generate unique Donation ID: DON-YYYY-XXXX
 const generateDonationId = () => {
@@ -49,15 +50,19 @@ exports.createDonation = async (req, res, next) => {
     if (donor) {
       donorId = donor._id;
     } else {
+      const dob = req.user.dateOfBirth || new Date('2000-01-01');
+      const computedAge = calculateAge(dob);
+      const validAge = !Number.isNaN(computedAge) && computedAge >= 18 && computedAge <= 65 ? computedAge : 24;
+
       donor = await Donor.create({
         userId: req.user._id,
         name: req.user.name,
         email: req.user.email,
         mobileNumber: req.user.mobileNumber,
         bloodGroup: bloodType,
-        dateOfBirth: req.user.dateOfBirth || new Date('2000-01-01'),
-        age: 24,
-        gender: req.user.gender || 'Other',
+        dateOfBirth: dob,
+        age: validAge,
+        gender: normalizeDonorGender(req.user.gender),
         district: donationLocation,
         city: donationLocation
       });

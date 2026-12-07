@@ -6,6 +6,7 @@ const {
   calculateAge,
   normalizeEmail,
   normalizeAvailability,
+  normalizeDonorGender,
   extractDonorEntries,
   normalizeDonorRecord
 } = require('../src/services/donorImportService');
@@ -42,6 +43,8 @@ test('Donor Import Normalizer - Handles Firebase RTDB edge cases', () => {
   assert.strictEqual(normalizeAvailability('available'), true);
   assert.strictEqual(normalizeAvailability('Not available'), false);
   assert.strictEqual(normalizeAvailability('unavailable'), false);
+  assert.strictEqual(normalizeDonorGender('Prefer not to say'), 'Not Specified');
+  assert.strictEqual(normalizeDonorGender('Female'), 'Female');
 
   const age = calculateAge('2008-03-16', new Date('2026-12-07T00:00:00Z'));
   assert.strictEqual(age, 18);

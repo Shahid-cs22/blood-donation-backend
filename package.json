@@ -8,7 +8,9 @@
     "dev": "nodemon server.js",
     "seed": "node src/utils/seed.js",
     "import:donors": "node src/utils/importDonors.js",
-    "test": "node --test",
+    "test": "node --test test/api.test.js",
+    "test:e2e": "node test/e2e.test.js",
+    "test:probe": "node test/probe.js",
     "test:email": "node src/utils/testEmailCli.js"
   },
   "dependencies": {

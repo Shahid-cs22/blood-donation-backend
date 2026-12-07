@@ -37,6 +37,14 @@ const normalizeEmail = (rawEmail) => {
 };
 
 /**
+ * Normalize gender to a valid Donor schema enum value.
+ */
+const normalizeDonorGender = (rawGender) => {
+  const cleaned = typeof rawGender === 'string' ? rawGender.trim() : '';
+  return VALID_GENDERS.includes(cleaned) ? cleaned : 'Not Specified';
+};
+
+/**
  * Normalize availability status strings ("available", "Not available", "unavailable").
  */
 const normalizeAvailability = (rawStatus) => {
@@ -106,8 +114,7 @@ const normalizeDonorRecord = (rawRecord, keyHint = '') => {
   const state = (typeof rawRecord.state === 'string' && rawRecord.state.trim()) || 'Tamil Nadu';
   const area = (typeof rawRecord.area === 'string' && rawRecord.area.trim()) || rawLocation;
 
-  const rawGender = typeof rawRecord.gender === 'string' ? rawRecord.gender.trim() : '';
-  const gender = VALID_GENDERS.includes(rawGender) ? rawGender : 'Not Specified';
+  const gender = normalizeDonorGender(rawRecord.gender);
 
   const isAvailable =
     rawRecord.isAvailable !== undefined
@@ -302,6 +309,7 @@ module.exports = {
   calculateAge,
   normalizeEmail,
   normalizeAvailability,
+  normalizeDonorGender,
   extractDonorEntries,
   normalizeDonorRecord,
   ensureDonorIndexes,
