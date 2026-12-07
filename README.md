@@ -17,7 +17,7 @@
 
 - **Strict Donor Privacy**: Phone numbers and email coordinates are masked in public endpoints (`+91 98401 *****`). Full coordinates are disclosed only when a donor explicitly reviews and accepts a verified patient contact request in-app.
 - **Ownership Validation**: Backend middleware enforces that users can only modify their own donation appointments and blood requests. Admin overrides are strictly audited.
-- **Dual-Mode Email Dispatcher**: Production-grade Nodemailer transporter with real SMTP (Gmail / SendGrid / AWS SES) and automatic console fallback for instant local development without SMTP credentials.
+- **HTTPS Email Delivery**: Resend API delivery for OTPs and notifications, with a local development-only OTP fallback.
 - **Production Hardening**: Equipped with `helmet` HTTP security headers, CORS origin whitelisting, HTTP-only cookie JWT session handling, rate limiting on authentication routes, and centralized error handling.
 
 ---
@@ -94,33 +94,27 @@
 | `GET` | `/api/admin/export/donors` | Admin Only | Download active donors as CSV |
 | `GET` | `/api/admin/export/requests` | Admin Only | Download blood requests as CSV |
 | `GET` | `/api/admin/export/donations`| Admin Only | Download donation records as CSV |
-| `POST`| `/api/admin/test-email` | Admin Only | Test SMTP configuration & send diagnostic email |
+| `POST`| `/api/admin/test-email` | Admin Only | Send a diagnostic email |
 
 ---
 
-## 📧 Email & Nodemailer Configuration Guide
+## 📧 Email Configuration
 
-Blood Hero uses Nodemailer for dispatching OTP verification codes, emergency blood alerts, and contact inquiries.
+Blood Hero sends OTP verification codes, urgent blood alerts, donor contact requests, and contact inquiries through the Resend HTTPS email API. This works on Render Free, where outbound SMTP ports are blocked.
 
-### How to Configure Gmail SMTP (Google App Password)
-Standard Google account passwords are **not accepted** by Google SMTP. You must generate an App Password:
-
-1. Go to your **Google Account Security Settings**: [https://myaccount.google.com/security](https://myaccount.google.com/security)
-2. Ensure **2-Step Verification** is turned **ON**.
-3. Go to **App Passwords**: [https://myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
-4. Under *App name*, enter `Blood Hero`, and click **Create**.
-5. Google will provide a 16-character code (e.g. `abcd efgh ijkl mnop`).
-6. Set the variables in your local `.env` or in your **Render Environment Variables**:
+1. Create a Resend account and verify a domain you control. A Gmail address cannot be used as the sender for this integration.
+2. Create a sending-only Resend API key, restricted to the verified sending domain.
+3. Set these variables in local `backend/.env` and in **Render → your service → Environment**:
    ```env
-   EMAIL_SERVICE=gmail
-   EMAIL_USER=your_email@gmail.com
-   EMAIL_PASS=abcdefghijklmnop
-   EMAIL_FROM="Blood Hero Organization" <your_email@gmail.com>
+   RESEND_API_KEY=re_your_resend_api_key
+   EMAIL_FROM="Blood Hero Organization" <no-reply@your-verified-domain.com>
    ```
-   *(Note: The server automatically strips any spaces from `EMAIL_PASS`).*
+4. Set `NODE_ENV=production` in Render, save the environment, and deploy the service.
 
-### Automated Development Fallback
-If `EMAIL_USER` or `EMAIL_PASS` is not set (or during local offline development), Blood Hero will never block registration. The 6-digit OTP code is automatically logged into the terminal output:
+The sender address must belong to the verified domain. See [Resend's Node.js guide](https://resend.com/nodejs) and [domain setup instructions](https://resend.com/docs/dashboard/domains/introduction).
+
+### Development Fallback
+Without valid email API settings, local development can fall back to the backend terminal. Set `ALLOW_DEV_EMAIL_FALLBACK=true` only in your local `.env` to enable that behavior and show the OTP in the local verification screen. Do not set this on Render. The guard requires both this explicit flag and `NODE_ENV=development`, so a misconfigured Render `NODE_ENV` alone cannot expose or log OTPs. Configure the API key and sender before relying on email verification.
 ```
 ✉️  [DEV EMAIL DISPATCH]
    To: user@example.com
@@ -161,11 +155,8 @@ If `EMAIL_USER` or `EMAIL_PASS` is not set (or during local offline development)
    JWT_SECRET=your_jwt_secret_key_here
    JWT_EXPIRES_IN=7d
    CLIENT_URL=http://localhost:5173
-   EMAIL_HOST=smtp.gmail.com
-   EMAIL_PORT=587
-   EMAIL_USER=your_email@gmail.com
-   EMAIL_PASS=your_email_app_password
-   EMAIL_FROM="Blood Hero Organization" <no-reply@bloodhero.org>
+   RESEND_API_KEY=re_your_resend_api_key
+   EMAIL_FROM="Blood Hero Organization" <no-reply@your-verified-domain.com>
    ```
 
 4. **Initialize Administrator Account:**
@@ -199,7 +190,7 @@ backend/
 │   ├── middleware/         # auth (JWT), requireVerified, requireRole, errorHandler
 │   ├── models/             # Mongoose schemas (User, Donor, Donation, BloodRequest, Camp, OTP, etc.)
 │   ├── routes/             # Express router definitions
-│   ├── services/           # emailService (SMTP / dev logger), matchingService
+│   ├── services/           # emailService (Resend API / dev logger), matchingService
 │   └── utils/              # Database seed & reset scripts
 ├── test/                   # Automated API and compatibility test scripts
 ├── .env.example            # Sanitized environment template

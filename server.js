@@ -12,7 +12,7 @@ dotenv.config();
 
 const connectDB = require('./src/config/db');
 const errorHandler = require('./src/middleware/errorHandler');
-const { verifySmtpConnection } = require('./src/services/emailService');
+const { verifyEmailConfiguration } = require('./src/services/emailService');
 
 // Route files
 const authRoutes = require('./src/routes/authRoutes');
@@ -28,8 +28,8 @@ const contactRoutes = require('./src/routes/contactRoutes');
 // Connect to Database
 connectDB();
 
-// Test & Verify SMTP Configuration
-verifySmtpConnection();
+// Check Email API configuration (does not send a test email)
+verifyEmailConfiguration();
 
 const app = express();
 

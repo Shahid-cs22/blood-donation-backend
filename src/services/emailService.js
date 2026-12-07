@@ -1,137 +1,60 @@
-const nodemailer = require('nodemailer');
+const RESEND_API_URL = 'https://api.resend.com/emails';
 
-// Sanitize credentials
-const getCleanEmailUser = () => (process.env.EMAIL_USER || '').trim();
-const getCleanEmailPass = () => (process.env.EMAIL_PASS || '').replace(/\s+/g, '');
+const getResendApiKey = () => (process.env.RESEND_API_KEY || '').trim();
+const getFromAddress = () => (process.env.EMAIL_FROM || '').trim();
+const isEmailApiConfigured = () => Boolean(getResendApiKey() && getFromAddress());
+const isDevelopmentEmailFallbackEnabled = () =>
+  process.env.NODE_ENV === 'development' && process.env.ALLOW_DEV_EMAIL_FALLBACK === 'true';
 
-const isGmailService = () => {
-  const user = getCleanEmailUser().toLowerCase();
-  const host = (process.env.EMAIL_HOST || '').toLowerCase();
-  return (
-    process.env.EMAIL_SERVICE === 'gmail' ||
-    user.endsWith('@gmail.com') ||
-    host.includes('gmail')
-  );
+const getEmailConfigurationError = () => {
+  const missing = [];
+  if (!getResendApiKey()) missing.push('RESEND_API_KEY');
+  if (!getFromAddress()) missing.push('EMAIL_FROM');
+  return missing.length ? `Email delivery is not configured. Set ${missing.join(' and ')}.` : null;
 };
 
-// Helper to check if SMTP credentials are provided
-const isSmtpConfigured = () => {
-  return Boolean(getCleanEmailUser() && getCleanEmailPass());
-};
-
-const SMTP_TIMEOUTS = {
-  connectionTimeout: 6000,
-  greetingTimeout: 6000,
-  socketTimeout: 8000
-};
-
-// Build Nodemailer transport configuration from environment variables
-const getSmtpTransportConfig = () => {
-  const user = getCleanEmailUser();
-  const pass = getCleanEmailPass();
-  const host = (process.env.EMAIL_HOST || '').trim();
-
-  if (host) {
-    const port = parseInt(process.env.EMAIL_PORT || '587', 10);
-    const hasExplicitSecure = process.env.EMAIL_SECURE !== undefined && process.env.EMAIL_SECURE.trim() !== '';
-    const secure = hasExplicitSecure
-      ? process.env.EMAIL_SECURE.trim().toLowerCase() === 'true'
-      : port === 465;
-
-    return {
-      host,
-      port,
-      secure,
-      ...SMTP_TIMEOUTS,
-      auth: {
-        user,
-        pass
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    };
+/** Report email API configuration without sending a message. */
+const verifyEmailConfiguration = async () => {
+  const error = getEmailConfigurationError();
+  if (error) {
+    console.warn(`ℹ️  [Email API] ${error}`);
+    return { configured: false, status: 'unconfigured', error };
   }
 
-  if (isGmailService()) {
-    return {
-      service: 'gmail',
-      ...SMTP_TIMEOUTS,
-      auth: {
-        user,
-        pass
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    };
-  }
-
-  // Generic SMTP fallback
-  const port = parseInt(process.env.EMAIL_PORT || '587', 10);
-  const hasExplicitSecure = process.env.EMAIL_SECURE !== undefined && process.env.EMAIL_SECURE.trim() !== '';
-  return {
-    host: 'smtp.gmail.com',
-    port,
-    secure: hasExplicitSecure ? process.env.EMAIL_SECURE.trim().toLowerCase() === 'true' : port === 465,
-    ...SMTP_TIMEOUTS,
-    auth: {
-      user,
-      pass
-    },
-    tls: {
-      rejectUnauthorized: false
-    }
-  };
+  console.log('✅ [Email API] Resend credentials and sender address are configured.');
+  return { configured: true, status: 'configured' };
 };
 
-// Create transporter
-const getTransporter = () => {
-  return nodemailer.createTransport(getSmtpTransportConfig());
-};
-
-const getFromAddress = () => {
-  if (process.env.EMAIL_FROM) {
-    return process.env.EMAIL_FROM;
-  }
-  const user = getCleanEmailUser();
-  if (user) {
-    return `"Blood Hero Organization" <${user}>`;
-  }
-  return '"Blood Hero Organization" <no-reply@bloodhero.org>';
-};
-
-/**
- * Diagnostic method to test SMTP connectivity
- */
-const verifySmtpConnection = async () => {
-  if (!isSmtpConfigured()) {
-    console.log('ℹ️  [SMTP Info] EMAIL_USER or EMAIL_PASS not configured. Falling back to local terminal dispatch for OTP codes.');
-    return { configured: false, status: 'unconfigured' };
-  }
+/** Send one email through Resend's HTTPS API. */
+const sendEmail = async ({ to, subject, html }) => {
+  const configError = getEmailConfigurationError();
+  if (configError) return { success: false, delivered: false, error: configError };
 
   try {
-    const config = getSmtpTransportConfig();
-    const transporter = nodemailer.createTransport(config);
-    await transporter.verify();
-    const endpointLabel = config.host ? `${config.host}:${config.port}` : 'Gmail';
-    console.log(`✅ [SMTP Connected] Ready to send live emails via ${endpointLabel} as ${getCleanEmailUser()}`);
-    return { configured: true, status: 'connected' };
-  } catch (err) {
-    console.error('\n⚠️  [SMTP Error Diagnostics]:', err.message);
-    if (
-      err.message.includes('535') ||
-      err.message.includes('BadCredentials') ||
-      err.message.includes('Username and Password not accepted')
-    ) {
-      console.error('👉 GMAIL AUTHENTICATION TIP: Standard Gmail passwords will be rejected by Google SMTP.');
-      console.error('   Please generate a 16-character Google App Password:');
-      console.error('   1. Turn on 2-Step Verification: https://myaccount.google.com/security');
-      console.error('   2. Create App Password at: https://myaccount.google.com/apppasswords');
-      console.error('   3. Set EMAIL_PASS=<16_character_app_password> in your .env or Render dashboard.\n');
+    const response = await fetch(RESEND_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${getResendApiKey()}`,
+        'Content-Type': 'application/json'
+      },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ from: getFromAddress(), to, subject, html })
+    });
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const message = result.message || result.error || `Email API request failed (${response.status}).`;
+      return { success: false, delivered: false, error: message };
     }
-    return { configured: true, status: 'error', error: err.message };
+
+    return { success: true, delivered: true, messageId: result.id || null };
+  } catch (err) {
+    return { success: false, delivered: false, error: err.message || 'Email API request failed.' };
   }
+};
+
+const logDevEmail = ({ to, subject, purpose }) => {
+  console.log(`📧 [DEV EMAIL] ${purpose || subject} for ${to}`);
 };
 
 /**
@@ -202,34 +125,30 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
 
   const html = getHtmlTemplate({ title, bodyHtml });
 
-  let smtpError = null;
-  if (isSmtpConfigured()) {
-    try {
-      const transporter = getTransporter();
-      await transporter.sendMail({
-        from: getFromAddress(),
-        to: email,
-        subject: `[Blood Hero] ${title}: ${otp}`,
-        html
-      });
-      console.log(`📧 Live email delivered to ${email} with OTP: ${otp}`);
-      return { success: true, delivered: true };
-    } catch (err) {
-      smtpError = err.message;
-      console.error(`⚠️ Failed to deliver live email to ${email}: ${err.message}. Providing terminal fallback.`);
-    }
+  const result = await sendEmail({
+    to: email,
+    subject: `[Blood Hero] ${title}: ${otp}`,
+    html
+  });
+
+  if (result.delivered) {
+    console.log(`📧 Email API accepted OTP email for ${email} (${result.messageId || 'no message ID'})`);
+    return result;
   }
 
-  // Fallback Dev Console Log (ensures dev testing is instant & never blocked)
-  console.log('\n======================================================');
-  console.log(`✉️  [DEV EMAIL DISPATCH]`);
-  console.log(`   To: ${email}`);
-  console.log(`   Purpose: ${purpose}`);
-  console.log(`   👉 OTP CODE: >>> ${otp} <<<`);
-  console.log(`   Expires in 10 minutes`);
-  console.log('======================================================\n');
+  console.error(`⚠️ Failed to deliver OTP email: ${result.error}`);
+  if (isDevelopmentEmailFallbackEnabled()) {
+    console.log('\n======================================================');
+    console.log('✉️  [DEV EMAIL DISPATCH]');
+    console.log(`   To: ${email}`);
+    console.log(`   Purpose: ${purpose}`);
+    console.log(`   👉 OTP CODE: >>> ${otp} <<<`);
+    console.log('   Expires in 10 minutes');
+    console.log('======================================================\n');
+    return { ...result, success: true, devMode: true };
+  }
 
-  return { success: true, delivered: false, devMode: true, error: smtpError };
+  return result;
 };
 
 /**
@@ -257,23 +176,19 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
     ctaUrl: `${process.env.CLIENT_URL || 'http://localhost:5173'}/requests`
   });
 
-  if (isSmtpConfigured()) {
-    try {
-      const transporter = getTransporter();
-      await transporter.sendMail({
-        from: getFromAddress(),
-        to: donorEmail,
-        subject: `[Urgent Need] ${requestDetails.bloodGroup} Blood Required at ${requestDetails.hospitalName}`,
-        html
-      });
-      return { success: true };
-    } catch (err) {
-      console.error('Email sending error:', err.message);
-    }
-  }
+  const result = await sendEmail({
+    to: donorEmail,
+    subject: `[Urgent Need] ${requestDetails.bloodGroup} Blood Required at ${requestDetails.hospitalName}`,
+    html
+  });
+  if (result.delivered) return result;
 
-  console.log(`📧 [DEV EMAIL] Urgent Blood Alert sent to donor ${donorEmail} for ${requestDetails.bloodGroup}`);
-  return { success: true };
+  console.error(`⚠️ Urgent blood alert email failed: ${result.error}`);
+  if (isDevelopmentEmailFallbackEnabled()) {
+    logDevEmail({ to: donorEmail, subject: 'Urgent blood alert' });
+    return { ...result, success: true, devMode: true };
+  }
+  return result;
 };
 
 /**
@@ -297,23 +212,20 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
 
   const html = getHtmlTemplate({ title, bodyHtml });
 
-  if (isSmtpConfigured()) {
-    try {
-      const transporter = getTransporter();
-      await transporter.sendMail({
-        from: getFromAddress(),
-        to: process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com',
-        subject: `[Blood Hero Contact] ${subject || 'New Visitor Message'} from ${name}`,
-        html
-      });
-      return { success: true };
-    } catch (err) {
-      console.error('Email sending error:', err.message);
-    }
-  }
+  const recipient = process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com';
+  const result = await sendEmail({
+    to: recipient,
+    subject: `[Blood Hero Contact] ${subject || 'New Visitor Message'} from ${name}`,
+    html
+  });
+  if (result.delivered) return result;
 
-  console.log(`📧 [DEV EMAIL] Contact Inquiry from ${name} (${email}): "${subject}"`);
-  return { success: true };
+  console.error(`⚠️ Contact inquiry email failed: ${result.error}`);
+  if (isDevelopmentEmailFallbackEnabled()) {
+    logDevEmail({ to: recipient, subject: `Contact inquiry from ${name}` });
+    return { ...result, success: true, devMode: true };
+  }
+  return result;
 };
 
 /**
@@ -379,57 +291,52 @@ const sendDonorContactRequestEmail = async ({
     ctaUrl: isDirectoryDonor ? `${clientUrl}/admin` : `${clientUrl}/dashboard?tab=contact-requests`
   });
 
-  if (isSmtpConfigured()) {
-    try {
-      const transporter = getTransporter();
-      await transporter.sendMail({
-        from: getFromAddress(),
-        to: toEmail,
-        subject: `[Blood Hero] ${bloodGroupRequired} Contact Request for ${patientName}`,
-        html
-      });
-      return { success: true, delivered: true };
-    } catch (err) {
-      console.error('Donor contact email sending error:', err.message);
-    }
-  }
+  const result = await sendEmail({
+    to: toEmail,
+    subject: `[Blood Hero] ${bloodGroupRequired} Contact Request for ${patientName}`,
+    html
+  });
+  if (result.delivered) return result;
 
-  console.log(`📧 [DEV EMAIL] Donor contact request alert for ${toEmail} (${bloodGroupRequired} - ${patientName})`);
-  return { success: true, delivered: false };
+  console.error(`⚠️ Donor contact request email failed: ${result.error}`);
+  if (isDevelopmentEmailFallbackEnabled()) {
+    logDevEmail({ to: toEmail, subject: `${bloodGroupRequired} donor contact request` });
+    return { ...result, success: true, devMode: true };
+  }
+  return result;
 };
 
 /**
  * Diagnostic test email method
  */
 const sendTestEmail = async (targetEmail) => {
-  if (!isSmtpConfigured()) {
+  if (!isEmailApiConfigured()) {
     return {
       success: false,
-      message: 'SMTP credentials (EMAIL_USER & EMAIL_PASS) are not configured in your environment.'
+      message: getEmailConfigurationError()
     };
   }
 
   const title = 'Test Email from Blood Hero System';
   const bodyHtml = `
     <p>Congratulations!</p>
-    <p>Your Nodemailer configuration is working properly with <strong>${isGmailService() ? 'Google Gmail' : 'SMTP Server'}</strong>.</p>
+    <p>Your Resend email API configuration is working properly.</p>
     <p>Your platform is now fully capable of dispatching verification OTPs and urgent emergency alerts.</p>
   `;
 
   const html = getHtmlTemplate({ title, bodyHtml });
 
   try {
-    const transporter = getTransporter();
-    const info = await transporter.sendMail({
-      from: getFromAddress(),
+    const result = await sendEmail({
       to: targetEmail,
-      subject: '✅ [Blood Hero] Nodemailer Diagnostic Test Email',
+      subject: '✅ [Blood Hero] Email API Diagnostic Test Email',
       html
     });
+    if (!result.success) throw new Error(result.error || 'Email API request failed.');
     return {
       success: true,
-      message: `Test email sent successfully to ${targetEmail}`,
-      messageId: info.messageId
+      message: `Test email accepted by Resend for ${targetEmail}`,
+      messageId: result.messageId
     };
   } catch (err) {
     return {
@@ -446,8 +353,8 @@ module.exports = {
   sendContactInquiryEmail,
   sendDonorContactRequestEmail,
   sendTestEmail,
-  verifySmtpConnection,
-  isSmtpConfigured,
-  getSmtpTransportConfig
+  verifyEmailConfiguration,
+  isEmailApiConfigured,
+  sendEmail
 };
 

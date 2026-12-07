@@ -17,7 +17,18 @@ const generate6DigitOtp = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
 };
 
-// Issue a fresh OTP in MongoDB and dispatch via SMTP (with fast fallback)
+const isDevelopmentOtpResponseEnabled = () =>
+  process.env.NODE_ENV === 'development' && process.env.ALLOW_DEV_EMAIL_FALLBACK === 'true';
+
+const getOtpDeliveryFailureMessage = (developmentMessage) =>
+  isDevelopmentOtpResponseEnabled()
+    ? developmentMessage
+    : 'We could not send the verification code. Please try again shortly.';
+
+const getDevelopmentOtp = (otpCode, isDelivered) =>
+  isDevelopmentOtpResponseEnabled() && !isDelivered ? otpCode : undefined;
+
+// Issue a fresh OTP in MongoDB and dispatch through the email API.
 const issueAndSendOtp = async (email, purpose = 'VERIFY_EMAIL') => {
   const normalizedEmail = email.toLowerCase().trim();
   const otpCode = generate6DigitOtp();
@@ -35,7 +46,7 @@ const issueAndSendOtp = async (email, purpose = 'VERIFY_EMAIL') => {
   return {
     otpCode,
     isDelivered,
-    smtpError: emailResult?.error || null
+    emailError: emailResult?.error || null
   };
 };
 
@@ -84,11 +95,11 @@ exports.register = async (req, res, next) => {
         isPendingVerification: true,
         message: isDelivered
           ? 'A fresh 6-digit verification code has been sent to your email.'
-          : 'Verification code generated! (SMTP unavailable: use the on-screen code below)',
+          : getOtpDeliveryFailureMessage('Email service unavailable: use the on-screen code below.'),
         email: existingUser.email,
         userId: existingUser._id,
         emailDelivered: isDelivered,
-        devOtp: !isDelivered ? otpCode : undefined
+        devOtp: getDevelopmentOtp(otpCode, isDelivered)
       });
     }
 
@@ -111,11 +122,11 @@ exports.register = async (req, res, next) => {
       success: true,
       message: isDelivered
         ? 'Account created successfully! A 6-digit verification code has been sent to your email.'
-        : 'Account created! (SMTP unavailable: use the on-screen verification code)',
+        : `Account created. ${getOtpDeliveryFailureMessage('Email service unavailable: use the on-screen verification code')}`,
       email: user.email,
       userId: user._id,
       emailDelivered: isDelivered,
-      devOtp: !isDelivered ? otpCode : undefined
+      devOtp: getDevelopmentOtp(otpCode, isDelivered)
     });
   } catch (error) {
     next(error);
@@ -241,9 +252,9 @@ exports.login = async (req, res, next) => {
         email: user.email,
         message: isDelivered
           ? 'Your email is not verified yet. We have sent a new verification code to your email.'
-          : 'Your email is not verified yet. (SMTP unavailable: use the on-screen code)',
+          : `Your email is not verified yet. ${getOtpDeliveryFailureMessage('Email service unavailable: use the on-screen code')}`,
         emailDelivered: isDelivered,
-        devOtp: !isDelivered ? otpCode : undefined
+        devOtp: getDevelopmentOtp(otpCode, isDelivered)
       });
     }
 
@@ -300,9 +311,9 @@ exports.resendOtp = async (req, res, next) => {
       success: true,
       message: isDelivered
         ? `A fresh verification code has been sent to ${user.email}.`
-        : `Fresh verification code generated (SMTP unavailable: use the on-screen code).`,
+        : getOtpDeliveryFailureMessage('Fresh verification code generated; use the on-screen code.'),
       emailDelivered: isDelivered,
-      devOtp: !isDelivered ? otpCode : undefined
+      devOtp: getDevelopmentOtp(otpCode, isDelivered)
     });
   } catch (error) {
     next(error);
@@ -339,9 +350,9 @@ exports.forgotPassword = async (req, res, next) => {
       success: true,
       message: isDelivered
         ? 'Password reset code has been sent to your email.'
-        : 'Password reset code generated (SMTP unavailable: use the on-screen code).',
+        : getOtpDeliveryFailureMessage('Password reset code generated; use the on-screen code.'),
       emailDelivered: isDelivered,
-      devOtp: !isDelivered ? otpCode : undefined
+      devOtp: getDevelopmentOtp(otpCode, isDelivered)
     });
   } catch (error) {
     next(error);

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { getCompatibleDonorGroups, isCompatible } = require('../src/services/matchingService');
-const { getSmtpTransportConfig } = require('../src/services/emailService');
+const { isEmailApiConfigured, sendEmail } = require('../src/services/emailService');
 const {
   calculateAge,
   normalizeEmail,
@@ -92,42 +92,77 @@ test('Donor Import Normalizer - Handles Firebase RTDB edge cases', () => {
   assert.strictEqual(rec18.data.city, 'Kanyakumari');
 });
 
-test('SMTP Transport Config - Honors explicit EMAIL_HOST, EMAIL_PORT, and EMAIL_SECURE', () => {
+test('Resend email API - sends with configured key and sender', async () => {
   const prev = {
-    EMAIL_HOST: process.env.EMAIL_HOST,
-    EMAIL_PORT: process.env.EMAIL_PORT,
-    EMAIL_SECURE: process.env.EMAIL_SECURE,
-    EMAIL_USER: process.env.EMAIL_USER,
-    EMAIL_PASS: process.env.EMAIL_PASS
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    fetch: global.fetch
   };
 
   try {
-    process.env.EMAIL_HOST = 'smtp.gmail.com';
-    process.env.EMAIL_PORT = '587';
-    process.env.EMAIL_SECURE = 'false';
-    process.env.EMAIL_USER = 'test@gmail.com';
-    process.env.EMAIL_PASS = 'abcd efgh ijkl mnop';
+    process.env.RESEND_API_KEY = 're_test_key';
+    process.env.EMAIL_FROM = 'Blood Hero <no-reply@example.com>';
+    let request;
+    global.fetch = async (url, options) => {
+      request = { url, options, body: JSON.parse(options.body) };
+      return { ok: true, status: 200, json: async () => ({ id: 'email_test_123' }) };
+    };
 
-    const cfg587 = getSmtpTransportConfig();
-    assert.strictEqual(cfg587.host, 'smtp.gmail.com');
-    assert.strictEqual(cfg587.port, 587);
-    assert.strictEqual(cfg587.secure, false);
-    assert.strictEqual(cfg587.connectionTimeout, 6000);
-    assert.strictEqual(cfg587.greetingTimeout, 6000);
-    assert.strictEqual(cfg587.socketTimeout, 8000);
-    assert.strictEqual(cfg587.auth.pass, 'abcdefghijklmnop');
+    assert.strictEqual(isEmailApiConfigured(), true);
+    const result = await sendEmail({ to: 'donor@example.com', subject: 'OTP', html: '<p>123456</p>' });
 
-    process.env.EMAIL_PORT = '465';
-    delete process.env.EMAIL_SECURE;
-    const cfg465 = getSmtpTransportConfig();
-    assert.strictEqual(cfg465.port, 465);
-    assert.strictEqual(cfg465.secure, true);
-    assert.strictEqual(cfg465.connectionTimeout, 6000);
-  } finally {
-    Object.entries(prev).forEach(([k, v]) => {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
+    assert.strictEqual(request.url, 'https://api.resend.com/emails');
+    assert.strictEqual(request.options.headers.Authorization, 'Bearer re_test_key');
+    assert.deepStrictEqual(request.body, {
+      from: 'Blood Hero <no-reply@example.com>',
+      to: 'donor@example.com',
+      subject: 'OTP',
+      html: '<p>123456</p>'
     });
+    assert.deepStrictEqual(result, { success: true, delivered: true, messageId: 'email_test_123' });
+  } finally {
+    if (prev.RESEND_API_KEY === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = prev.RESEND_API_KEY;
+    if (prev.EMAIL_FROM === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = prev.EMAIL_FROM;
+    global.fetch = prev.fetch;
+  }
+});
+
+test('Resend email API - returns provider errors and rejects missing configuration', async () => {
+  const prev = {
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    fetch: global.fetch
+  };
+
+  try {
+    process.env.RESEND_API_KEY = 're_test_key';
+    process.env.EMAIL_FROM = 'Blood Hero <no-reply@example.com>';
+    global.fetch = async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ message: 'Invalid API key' })
+    });
+    const providerFailure = await sendEmail({ to: 'donor@example.com', subject: 'OTP', html: '<p>123456</p>' });
+    assert.deepStrictEqual(providerFailure, { success: false, delivered: false, error: 'Invalid API key' });
+
+    delete process.env.RESEND_API_KEY;
+    const missingConfig = await sendEmail({ to: 'donor@example.com', subject: 'OTP', html: '<p>123456</p>' });
+    assert.strictEqual(isEmailApiConfigured(), false);
+    assert.strictEqual(missingConfig.success, false);
+    assert.match(missingConfig.error, /RESEND_API_KEY/);
+
+    process.env.RESEND_API_KEY = 're_test_key';
+    delete process.env.EMAIL_FROM;
+    const missingSender = await sendEmail({ to: 'donor@example.com', subject: 'OTP', html: '<p>123456</p>' });
+    assert.match(missingSender.error, /EMAIL_FROM/);
+  } finally {
+    if (prev.RESEND_API_KEY === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = prev.RESEND_API_KEY;
+    if (prev.EMAIL_FROM === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = prev.EMAIL_FROM;
+    global.fetch = prev.fetch;
   }
 });
 
