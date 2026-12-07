@@ -53,7 +53,9 @@ async function runE2ETests() {
   console.log('🧪 Starting Full End-to-End Blood Hero Workflow Tests...\n');
 
   const testEmail = `e2e_user_${Date.now()}@example.com`;
+  const adminTestEmail = `e2e_admin_${Date.now()}@example.com`;
   const testPassword = 'TestPassword@123';
+  let createdAdminId = null;
   let createdUserId = null;
   let createdDonorId = null;
   let createdRequestId = null;
@@ -70,17 +72,26 @@ async function runE2ETests() {
     assert.strictEqual(health.data.database, 'connected', 'Database must be connected');
     console.log('1. Health & MongoDB Connectivity: ✅ Passed');
 
-    // 2. Admin Login & Dashboard Analytics
-    const adminEmail = process.env.ADMIN_INITIAL_EMAIL || 'moh.shahid2004@gmail.com';
-    const adminPassword = process.env.ADMIN_INITIAL_PASSWORD || 'shahidrt@ety';
+    // 2. Temporary E2E Admin Login & Dashboard Analytics
+    const tempAdmin = await User.create({
+      name: 'E2E Admin',
+      email: adminTestEmail,
+      mobileNumber: '9876543211',
+      password: testPassword,
+      role: 'admin',
+      isEmailVerified: true,
+      termsAgreed: true
+    });
+    createdAdminId = tempAdmin._id;
+
     const adminLogin = await request('POST', '/api/auth/login', {
-      email: adminEmail,
-      password: adminPassword
+      email: adminTestEmail,
+      password: testPassword
     });
     assert.strictEqual(adminLogin.status, 200, `Admin login failed: ${adminLogin.data?.message}`);
     assert.strictEqual(adminLogin.data.user.role, 'admin', 'Admin account must have role=admin');
     const adminToken = adminLogin.data.token;
-    console.log(`2. Admin Login (${adminEmail}): ✅ Passed`);
+    console.log('2. Admin Login (E2E Admin): ✅ Passed');
 
     const adminStats = await request('GET', '/api/admin/dashboard', null, adminToken);
     assert.strictEqual(adminStats.status, 200);
@@ -218,7 +229,7 @@ async function runE2ETests() {
     assert.strictEqual(crRes.status, 201, `Directory donor contact request failed: ${crRes.data?.message}`);
     console.log('10. Contact Request for Directory Donor (Null-safe userId): ✅ Passed');
 
-    // 9. Camp Creation (Admin) & User Registration / Cancellation
+    // 9. Camp Creation (Admin, including city->district fallback) & User Registration / Cancellation
     const campRes = await request(
       'POST',
       '/api/camps',
@@ -231,7 +242,6 @@ async function runE2ETests() {
         venue: 'Community Hall',
         address: 'Main Road',
         city: 'Nagercoil',
-        district: 'Kanyakumari',
         organizer: 'Blood Hero E2E',
         contactPhone: '9876543210',
         registrationLimit: 50
@@ -269,6 +279,7 @@ async function runE2ETests() {
     if (createdRequestId) await BloodRequest.findByIdAndDelete(createdRequestId);
     if (createdDonorId) await Donor.findByIdAndDelete(createdDonorId);
     if (createdUserId) await User.findByIdAndDelete(createdUserId);
+    if (createdAdminId) await User.findByIdAndDelete(createdAdminId);
     await OTP.deleteMany({ email: testEmail });
     await mongoose.disconnect();
   }

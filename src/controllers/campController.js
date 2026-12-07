@@ -228,7 +228,14 @@ exports.getMyCampRegistrations = async (req, res, next) => {
  */
 exports.createCamp = async (req, res, next) => {
   try {
-    const camp = await DonationCamp.create(req.body);
+    const payload = { ...req.body };
+    if (!payload.district || !String(payload.district).trim()) {
+      payload.district = payload.city ? String(payload.city).trim() : '';
+    }
+    if (!payload.startTime) payload.startTime = '09:00 AM';
+    if (!payload.endTime) payload.endTime = '04:00 PM';
+
+    const camp = await DonationCamp.create(payload);
     res.status(201).json({
       success: true,
       message: 'Donation camp created successfully.',
