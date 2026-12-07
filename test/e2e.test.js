@@ -158,7 +158,36 @@ async function runE2ETests() {
     assert.strictEqual(donorRes.status, 201, `Donor registration failed: ${donorRes.data?.message}`);
     assert.strictEqual(donorRes.data.donor.gender, 'Not Specified');
     createdDonorId = donorRes.data.donor._id;
-    console.log('7. Donor Profile Enrollment (A1+ & Gender Normalization): ✅ Passed');
+
+    // 5b. Donor Self-Edit (DOB with age recalc, Phone, Blood Group) & Admin Donor Edit
+    const selfEditRes = await request(
+      'PUT',
+      '/api/donors/me',
+      {
+        dateOfBirth: '1995-04-10',
+        mobileNumber: '9123456789',
+        bloodGroup: 'B+'
+      },
+      userToken
+    );
+    assert.strictEqual(selfEditRes.status, 200, `Self donor edit failed: ${selfEditRes.data?.message}`);
+    assert.strictEqual(selfEditRes.data.donor.mobileNumber, '9123456789');
+    assert.strictEqual(selfEditRes.data.donor.bloodGroup, 'B+');
+    assert.strictEqual(selfEditRes.data.donor.age, 31, 'Age must be recalculated from new DOB');
+
+    const adminEditRes = await request(
+      'PUT',
+      `/api/admin/donors/${createdDonorId}`,
+      {
+        bloodGroup: 'A1+',
+        city: 'Eathamozhi'
+      },
+      adminToken
+    );
+    assert.strictEqual(adminEditRes.status, 200, `Admin donor edit failed: ${adminEditRes.data?.message}`);
+    assert.strictEqual(adminEditRes.data.donor.bloodGroup, 'A1+');
+    assert.strictEqual(adminEditRes.data.donor.city, 'Eathamozhi');
+    console.log('7. Donor Enrollment + Self & Admin Profile Edits: ✅ Passed');
 
     // 6. Create Blood Request & Auto-Match
     const reqRes = await request(

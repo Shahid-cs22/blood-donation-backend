@@ -6,6 +6,7 @@ const {
   toggleUserSuspension,
   updateUserRole,
   getDonorsAdmin,
+  updateDonorAdmin,
   importDonors,
   exportCsv,
   testEmail
@@ -22,6 +23,7 @@ router.get('/users', getUsers);
 router.patch('/users/:id/suspend', toggleUserSuspension);
 router.patch('/users/:id/role', updateUserRole);
 router.get('/donors', getDonorsAdmin);
+router.put('/donors/:id', updateDonorAdmin);
 router.post('/donors/import', importDonors);
 router.get('/export/:type', exportCsv);
 router.post('/test-email', testEmail);

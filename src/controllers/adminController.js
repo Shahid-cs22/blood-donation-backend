@@ -5,6 +5,7 @@ const BloodRequest = require('../models/BloodRequest');
 const DonationCamp = require('../models/DonationCamp');
 const { sendTestEmail } = require('../services/emailService');
 const { importDonorsFromPayload } = require('../services/donorImportService');
+const { applyDonorUpdates } = require('./donorController');
 
 /**
  * @desc    Get High-Level Admin Dashboard Statistics & Analytics
@@ -212,6 +213,41 @@ exports.getDonorsAdmin = async (req, res, next) => {
       page: pageNum,
       pages: Math.ceil(total / limitNum),
       donors
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update Any Donor Record (Admin)
+ * @route   PUT /api/admin/donors/:id
+ * @access  Private (Admin)
+ */
+exports.updateDonorAdmin = async (req, res, next) => {
+  try {
+    const donor = await Donor.findById(req.params.id);
+    if (!donor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor record not found.'
+      });
+    }
+
+    const { error } = applyDonorUpdates(donor, req.body, { allowAdminFields: true });
+    if (error) {
+      return res.status(400).json({
+        success: false,
+        message: error
+      });
+    }
+
+    await donor.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Donor record updated successfully.',
+      donor
     });
   } catch (error) {
     next(error);

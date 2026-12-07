@@ -1,7 +1,116 @@
 const Donor = require('../models/Donor');
 const User = require('../models/User');
 
-const { calculateAge, normalizeDonorGender } = require('../services/donorImportService');
+const {
+  SUPPORTED_BLOOD_GROUPS,
+  calculateAge,
+  normalizeDonorGender,
+  normalizeEmail
+} = require('../services/donorImportService');
+
+// Shared helper to validate and apply donor profile edits
+const applyDonorUpdates = (donor, body, { allowAdminFields = false } = {}) => {
+  const {
+    name,
+    bloodGroup,
+    dateOfBirth,
+    gender,
+    mobileNumber,
+    email,
+    district,
+    city,
+    state,
+    area,
+    lastDonationDate,
+    isAvailable,
+    preferredContact,
+    bio,
+    profileImage,
+    status
+  } = body || {};
+
+  if (name !== undefined) {
+    const trimmedName = String(name).trim();
+    if (!trimmedName) {
+      return { error: 'Donor name cannot be empty.' };
+    }
+    donor.name = trimmedName;
+  }
+
+  if (bloodGroup !== undefined) {
+    const normalizedGroup = String(bloodGroup).trim().toUpperCase();
+    if (!SUPPORTED_BLOOD_GROUPS.includes(normalizedGroup)) {
+      return { error: `Invalid blood group: ${bloodGroup}` };
+    }
+    donor.bloodGroup = normalizedGroup;
+  }
+
+  if (dateOfBirth !== undefined && dateOfBirth !== '') {
+    const parsedDob = new Date(dateOfBirth);
+    if (Number.isNaN(parsedDob.getTime())) {
+      return { error: 'Please provide a valid date of birth.' };
+    }
+    const updatedAge = calculateAge(parsedDob);
+    if (Number.isNaN(updatedAge) || updatedAge < 18 || updatedAge > 65) {
+      return {
+        error: `Donor age must be between 18 and 65 years. Calculated age: ${updatedAge}`
+      };
+    }
+    donor.dateOfBirth = parsedDob;
+    donor.age = updatedAge;
+  }
+
+  if (gender !== undefined) {
+    donor.gender = normalizeDonorGender(gender);
+  }
+
+  if (mobileNumber !== undefined) {
+    const trimmedPhone = String(mobileNumber).trim();
+    if (!trimmedPhone) {
+      return { error: 'Mobile number cannot be empty.' };
+    }
+    donor.mobileNumber = trimmedPhone;
+  }
+
+  if (district !== undefined) {
+    const trimmedDistrict = String(district).trim();
+    if (!trimmedDistrict) {
+      return { error: 'District cannot be empty.' };
+    }
+    donor.district = trimmedDistrict;
+  }
+
+  if (city !== undefined) {
+    const trimmedCity = String(city).trim();
+    if (!trimmedCity) {
+      return { error: 'City cannot be empty.' };
+    }
+    donor.city = trimmedCity;
+  }
+
+  if (state !== undefined) donor.state = String(state).trim();
+  if (area !== undefined) donor.area = String(area).trim();
+  if (lastDonationDate !== undefined) {
+    donor.lastDonationDate = lastDonationDate ? new Date(lastDonationDate) : null;
+  }
+  if (isAvailable !== undefined) donor.isAvailable = Boolean(isAvailable);
+  if (preferredContact) donor.preferredContact = preferredContact;
+  if (bio !== undefined) donor.bio = String(bio).slice(0, 300);
+  if (profileImage !== undefined) donor.profileImage = profileImage;
+
+  if (allowAdminFields) {
+    if (email !== undefined) {
+      donor.email = normalizeEmail(email);
+    }
+    if (status && ['active', 'paused', 'deactivated'].includes(status)) {
+      donor.status = status;
+    }
+  }
+
+  return { error: null };
+};
+
+exports.applyDonorUpdates = applyDonorUpdates;
 
 // Helper to mask phone number for privacy (+91 9876543210 -> +91 98••••••10)
 const maskPhone = (phone) => {
@@ -266,31 +375,13 @@ exports.updateMyDonorProfile = async (req, res, next) => {
       });
     }
 
-    const {
-      bloodGroup,
-      mobileNumber,
-      district,
-      city,
-      state,
-      area,
-      lastDonationDate,
-      isAvailable,
-      preferredContact,
-      bio,
-      profileImage
-    } = req.body;
-
-    if (bloodGroup) donor.bloodGroup = bloodGroup;
-    if (mobileNumber) donor.mobileNumber = mobileNumber;
-    if (district) donor.district = district;
-    if (city) donor.city = city;
-    if (state !== undefined) donor.state = state;
-    if (area !== undefined) donor.area = area;
-    if (lastDonationDate !== undefined) donor.lastDonationDate = lastDonationDate;
-    if (isAvailable !== undefined) donor.isAvailable = isAvailable;
-    if (preferredContact) donor.preferredContact = preferredContact;
-    if (bio !== undefined) donor.bio = bio;
-    if (profileImage !== undefined) donor.profileImage = profileImage;
+    const { error } = applyDonorUpdates(donor, req.body);
+    if (error) {
+      return res.status(400).json({
+        success: false,
+        message: error
+      });
+    }
 
     await donor.save();
 
