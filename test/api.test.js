@@ -109,6 +109,9 @@ test('SMTP Transport Config - Honors explicit EMAIL_HOST, EMAIL_PORT, and EMAIL_
     assert.strictEqual(cfg587.host, 'smtp.gmail.com');
     assert.strictEqual(cfg587.port, 587);
     assert.strictEqual(cfg587.secure, false);
+    assert.strictEqual(cfg587.connectionTimeout, 6000);
+    assert.strictEqual(cfg587.greetingTimeout, 6000);
+    assert.strictEqual(cfg587.socketTimeout, 8000);
     assert.strictEqual(cfg587.auth.pass, 'abcdefghijklmnop');
 
     process.env.EMAIL_PORT = '465';
@@ -116,6 +119,7 @@ test('SMTP Transport Config - Honors explicit EMAIL_HOST, EMAIL_PORT, and EMAIL_
     const cfg465 = getSmtpTransportConfig();
     assert.strictEqual(cfg465.port, 465);
     assert.strictEqual(cfg465.secure, true);
+    assert.strictEqual(cfg465.connectionTimeout, 6000);
   } finally {
     Object.entries(prev).forEach(([k, v]) => {
       if (v === undefined) delete process.env[k];

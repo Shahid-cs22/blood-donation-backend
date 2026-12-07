@@ -19,6 +19,12 @@ const isSmtpConfigured = () => {
   return Boolean(getCleanEmailUser() && getCleanEmailPass());
 };
 
+const SMTP_TIMEOUTS = {
+  connectionTimeout: 6000,
+  greetingTimeout: 6000,
+  socketTimeout: 8000
+};
+
 // Build Nodemailer transport configuration from environment variables
 const getSmtpTransportConfig = () => {
   const user = getCleanEmailUser();
@@ -36,6 +42,7 @@ const getSmtpTransportConfig = () => {
       host,
       port,
       secure,
+      ...SMTP_TIMEOUTS,
       auth: {
         user,
         pass
@@ -49,6 +56,7 @@ const getSmtpTransportConfig = () => {
   if (isGmailService()) {
     return {
       service: 'gmail',
+      ...SMTP_TIMEOUTS,
       auth: {
         user,
         pass
@@ -66,6 +74,7 @@ const getSmtpTransportConfig = () => {
     host: 'smtp.gmail.com',
     port,
     secure: hasExplicitSecure ? process.env.EMAIL_SECURE.trim().toLowerCase() === 'true' : port === 465,
+    ...SMTP_TIMEOUTS,
     auth: {
       user,
       pass
@@ -193,6 +202,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
 
   const html = getHtmlTemplate({ title, bodyHtml });
 
+  let smtpError = null;
   if (isSmtpConfigured()) {
     try {
       const transporter = getTransporter();
@@ -205,6 +215,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
       console.log(`📧 Live email delivered to ${email} with OTP: ${otp}`);
       return { success: true, delivered: true };
     } catch (err) {
+      smtpError = err.message;
       console.error(`⚠️ Failed to deliver live email to ${email}: ${err.message}. Providing terminal fallback.`);
     }
   }
@@ -218,7 +229,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
   console.log(`   Expires in 10 minutes`);
   console.log('======================================================\n');
 
-  return { success: true, devMode: true };
+  return { success: true, delivered: false, devMode: true, error: smtpError };
 };
 
 /**

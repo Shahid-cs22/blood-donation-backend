@@ -17,8 +17,30 @@ const generate6DigitOtp = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
 };
 
+// Issue a fresh OTP in MongoDB and dispatch via SMTP (with fast fallback)
+const issueAndSendOtp = async (email, purpose = 'VERIFY_EMAIL') => {
+  const normalizedEmail = email.toLowerCase().trim();
+  const otpCode = generate6DigitOtp();
+
+  await OTP.deleteMany({ email: normalizedEmail, purpose });
+  await OTP.create({
+    email: normalizedEmail,
+    otp: otpCode,
+    purpose
+  });
+
+  const emailResult = await sendOtpEmail(normalizedEmail, otpCode, purpose);
+  const isDelivered = Boolean(emailResult?.delivered);
+
+  return {
+    otpCode,
+    isDelivered,
+    smtpError: emailResult?.error || null
+  };
+};
+
 /**
- * @desc    Register a new user
+ * @desc    Register a new user (or re-issue OTP for pending unverified signup)
  * @route   POST /api/auth/register
  * @access  Public
  */
@@ -33,47 +55,63 @@ exports.register = async (req, res, next) => {
       });
     }
 
+    const normalizedEmail = email.toLowerCase().trim();
+
     // Check if user already exists
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
-      return res.status(400).json({
-        success: false,
-        message: 'An account with this email address already exists. Please log in.'
+      if (existingUser.isEmailVerified) {
+        return res.status(400).json({
+          success: false,
+          message: 'An account with this email address already exists. Please log in.'
+        });
+      }
+
+      // Unverified pending signup: refresh details and issue a new OTP
+      existingUser.name = name;
+      existingUser.mobileNumber = mobileNumber;
+      existingUser.password = password;
+      if (dateOfBirth) existingUser.dateOfBirth = dateOfBirth;
+      if (gender) existingUser.gender = gender;
+      if (location) existingUser.location = location;
+      if (termsAgreed !== undefined) existingUser.termsAgreed = termsAgreed;
+      await existingUser.save();
+
+      const { otpCode, isDelivered } = await issueAndSendOtp(existingUser.email, 'VERIFY_EMAIL');
+
+      return res.status(200).json({
+        success: true,
+        isPendingVerification: true,
+        message: isDelivered
+          ? 'A fresh 6-digit verification code has been sent to your email.'
+          : 'Verification code generated! (SMTP unavailable: use the on-screen code below)',
+        email: existingUser.email,
+        userId: existingUser._id,
+        emailDelivered: isDelivered,
+        devOtp: !isDelivered ? otpCode : undefined
       });
     }
 
     // Create user with isEmailVerified: false
     const user = await User.create({
       name,
-      email: email.toLowerCase(),
+      email: normalizedEmail,
       mobileNumber,
       password,
-      dateOfBirth,
+      dateOfBirth: dateOfBirth || undefined,
       gender,
       location: location || {},
       termsAgreed: termsAgreed !== undefined ? termsAgreed : true,
       isEmailVerified: false
     });
 
-    // Generate 6-digit OTP
-    const otpCode = generate6DigitOtp();
-    await OTP.deleteMany({ email: user.email, purpose: 'VERIFY_EMAIL' });
-    await OTP.create({
-      email: user.email,
-      otp: otpCode,
-      purpose: 'VERIFY_EMAIL',
-      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
-    });
-
-    // Send verification email (or terminal fallback)
-    const emailResult = await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
-    const isDelivered = Boolean(emailResult?.delivered);
+    const { otpCode, isDelivered } = await issueAndSendOtp(user.email, 'VERIFY_EMAIL');
 
     res.status(201).json({
       success: true,
       message: isDelivered
         ? 'Account created successfully! A 6-digit verification code has been sent to your email.'
-        : 'Account created! (SMTP not configured: code logged to terminal console)',
+        : 'Account created! (SMTP unavailable: use the on-screen verification code)',
       email: user.email,
       userId: user._id,
       emailDelivered: isDelivered,
@@ -195,17 +233,7 @@ exports.login = async (req, res, next) => {
 
     // Check if email is verified
     if (!user.isEmailVerified) {
-      // Send fresh OTP
-      const otpCode = generate6DigitOtp();
-      await OTP.deleteMany({ email: user.email, purpose: 'VERIFY_EMAIL' });
-      await OTP.create({
-        email: user.email,
-        otp: otpCode,
-        purpose: 'VERIFY_EMAIL',
-        expiresAt: new Date(Date.now() + 10 * 60 * 1000)
-      });
-      const emailResult = await sendOtpEmail(user.email, otpCode, 'VERIFY_EMAIL');
-      const isDelivered = Boolean(emailResult?.delivered);
+      const { otpCode, isDelivered } = await issueAndSendOtp(user.email, 'VERIFY_EMAIL');
 
       return res.status(403).json({
         success: false,
@@ -213,7 +241,7 @@ exports.login = async (req, res, next) => {
         email: user.email,
         message: isDelivered
           ? 'Your email is not verified yet. We have sent a new verification code to your email.'
-          : 'Your email is not verified yet. (SMTP unconfigured: code logged to terminal)',
+          : 'Your email is not verified yet. (SMTP unavailable: use the on-screen code)',
         emailDelivered: isDelivered,
         devOtp: !isDelivered ? otpCode : undefined
       });
@@ -266,23 +294,13 @@ exports.resendOtp = async (req, res, next) => {
       });
     }
 
-    const otpCode = generate6DigitOtp();
-    await OTP.deleteMany({ email: user.email, purpose });
-    await OTP.create({
-      email: user.email,
-      otp: otpCode,
-      purpose,
-      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
-    });
-
-    const emailResult = await sendOtpEmail(user.email, otpCode, purpose);
-    const isDelivered = Boolean(emailResult?.delivered);
+    const { otpCode, isDelivered } = await issueAndSendOtp(user.email, purpose);
 
     res.status(200).json({
       success: true,
       message: isDelivered
         ? `A fresh verification code has been sent to ${user.email}.`
-        : `Fresh code generated (SMTP unconfigured: code logged to terminal).`,
+        : `Fresh verification code generated (SMTP unavailable: use the on-screen code).`,
       emailDelivered: isDelivered,
       devOtp: !isDelivered ? otpCode : undefined
     });
@@ -315,23 +333,13 @@ exports.forgotPassword = async (req, res, next) => {
       });
     }
 
-    const otpCode = generate6DigitOtp();
-    await OTP.deleteMany({ email: user.email, purpose: 'RESET_PASSWORD' });
-    await OTP.create({
-      email: user.email,
-      otp: otpCode,
-      purpose: 'RESET_PASSWORD',
-      expiresAt: new Date(Date.now() + 10 * 60 * 1000)
-    });
-
-    const emailResult = await sendOtpEmail(user.email, otpCode, 'RESET_PASSWORD');
-    const isDelivered = Boolean(emailResult?.delivered);
+    const { otpCode, isDelivered } = await issueAndSendOtp(user.email, 'RESET_PASSWORD');
 
     res.status(200).json({
       success: true,
       message: isDelivered
         ? 'Password reset code has been sent to your email.'
-        : 'Password reset code generated (SMTP unconfigured: code logged to terminal).',
+        : 'Password reset code generated (SMTP unavailable: use the on-screen code).',
       emailDelivered: isDelivered,
       devOtp: !isDelivered ? otpCode : undefined
     });
