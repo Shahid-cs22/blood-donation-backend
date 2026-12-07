@@ -2,6 +2,7 @@ const ContactRequest = require('../models/ContactRequest');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
+const { sendDonorContactRequestEmail } = require('../services/emailService');
 
 /**
  * @desc    Submit a Contact Request to a Donor (Privacy workflow)
@@ -50,17 +51,33 @@ exports.createContactRequest = async (req, res, next) => {
     });
 
     if (donor.userId) {
-      // Notify Donor
+      // Notify Donor in-app
       await Notification.create({
         recipientId: donor.userId,
         title: `Contact Request: ${bloodGroupRequired} Blood Needed`,
         message: `${req.user.name} has requested your direct contact for patient ${patientName} at ${hospitalName}.`,
         type: 'contact',
-        link: '/dashboard'
+        link: '/dashboard?tab=contact-requests'
       });
+
+      // Notify Donor by email if valid email exists (non-blocking)
+      if (donor.email && donor.email.includes('@')) {
+        sendDonorContactRequestEmail({
+          toEmail: donor.email,
+          donorName: donor.name,
+          isDirectoryDonor: false,
+          patientName,
+          bloodGroupRequired,
+          hospitalName,
+          urgency,
+          message,
+          requesterName: req.user.name,
+          requesterPhone: req.user.mobileNumber
+        }).catch((err) => console.error('Donor contact email error:', err.message));
+      }
     } else {
       // Directory donor without a linked user account: notify admin coordinators
-      const admins = await User.find({ role: 'admin' }).select('_id');
+      const admins = await User.find({ role: 'admin' }).select('_id name email');
       await Promise.all(
         admins.map((admin) =>
           Notification.create({
@@ -72,6 +89,27 @@ exports.createContactRequest = async (req, res, next) => {
           })
         )
       );
+
+      const adminEmails = admins.map((a) => a.email).filter((e) => e && e.includes('@'));
+      if (adminEmails.length === 0 && process.env.ADMIN_INITIAL_EMAIL) {
+        adminEmails.push(process.env.ADMIN_INITIAL_EMAIL);
+      }
+      adminEmails.forEach((adminEmail) => {
+        sendDonorContactRequestEmail({
+          toEmail: adminEmail,
+          recipientName: 'Admin Coordinator',
+          donorName: donor.name,
+          donorPhone: donor.mobileNumber,
+          isDirectoryDonor: true,
+          patientName,
+          bloodGroupRequired,
+          hospitalName,
+          urgency,
+          message,
+          requesterName: req.user.name,
+          requesterPhone: req.user.mobileNumber
+        }).catch((err) => console.error('Admin directory contact email error:', err.message));
+      });
     }
 
     res.status(201).json({
@@ -101,10 +139,27 @@ exports.getMyContactRequests = async (req, res, next) => {
       incoming = await ContactRequest.find({ donorId: donor._id }).sort({ createdAt: -1 });
     }
 
-    // Outgoing requests I made to other donors
-    const outgoing = await ContactRequest.find({ requesterId: req.user._id })
+    // Outgoing requests I made to other donors (mask phone/email until Accepted)
+    const rawOutgoing = await ContactRequest.find({ requesterId: req.user._id })
       .populate('donorId', 'name bloodGroup city district mobileNumber email')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const outgoing = rawOutgoing.map((cr) => {
+      if (cr.status !== 'Accepted' && cr.donorId) {
+        return {
+          ...cr,
+          donorId: {
+            _id: cr.donorId._id,
+            name: cr.donorId.name,
+            bloodGroup: cr.donorId.bloodGroup,
+            city: cr.donorId.city,
+            district: cr.donorId.district
+          }
+        };
+      }
+      return cr;
+    });
 
     res.status(200).json({
       success: true,
@@ -117,7 +172,29 @@ exports.getMyContactRequests = async (req, res, next) => {
 };
 
 /**
- * @desc    Donor responds to Contact Request (Accept / Decline)
+ * @desc    Get Contact Requests for Admin Coordination (directory donors & overview)
+ * @route   GET /api/contact-requests/admin
+ * @access  Private (Admin)
+ */
+exports.getAdminContactRequests = async (req, res, next) => {
+  try {
+    const requests = await ContactRequest.find()
+      .populate('donorId', 'name bloodGroup city district mobileNumber email userId source')
+      .sort({ createdAt: -1 })
+      .limit(100);
+
+    res.status(200).json({
+      success: true,
+      total: requests.length,
+      requests
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Donor (or Admin for directory donors) responds to Contact Request (Accept / Decline)
  * @route   PATCH /api/contact-requests/:id/respond
  * @access  Private
  */
@@ -140,11 +217,21 @@ exports.respondToContactRequest = async (req, res, next) => {
       });
     }
 
-    const donor = await Donor.findOne({ userId: req.user._id });
-    if (!donor || donor._id.toString() !== contactReq.donorId.toString()) {
+    const targetDonor = await Donor.findById(contactReq.donorId);
+    if (!targetDonor) {
+      return res.status(404).json({
+        success: false,
+        message: 'Donor profile not found.'
+      });
+    }
+
+    const isDonorOwner = targetDonor.userId && targetDonor.userId.toString() === req.user._id.toString();
+    const isAdminForDirectoryDonor = req.user.role === 'admin' && !targetDonor.userId;
+
+    if (!isDonorOwner && !isAdminForDirectoryDonor) {
       return res.status(403).json({
         success: false,
-        message: 'Only the requested donor can respond to this contact request.'
+        message: 'Only the requested donor (or an admin for directory donors) can respond to this contact request.'
       });
     }
 
@@ -157,10 +244,10 @@ exports.respondToContactRequest = async (req, res, next) => {
       recipientId: contactReq.requesterId,
       title: `Donor Response: Request ${status}`,
       message: status === 'Accepted'
-        ? `Donor ${donor.name} (${donor.bloodGroup}) accepted your request! Direct phone: ${donor.mobileNumber}`
-        : `Donor ${donor.name} was unavailable to accept your contact request at this time.`,
+        ? `Donor ${targetDonor.name} (${targetDonor.bloodGroup}) request accepted! Direct phone: ${targetDonor.mobileNumber}`
+        : `Donor ${targetDonor.name} was unavailable to accept your contact request at this time.`,
       type: 'contact',
-      link: '/dashboard'
+      link: '/dashboard?tab=contact-requests'
     });
 
     res.status(200).json({

@@ -317,6 +317,88 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
 };
 
 /**
+ * Escape basic HTML characters for safe email rendering
+ */
+const escapeHtml = (value) =>
+  String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+/**
+ * Send Donor Contact Request email to Donor or Admin Coordinator
+ */
+const sendDonorContactRequestEmail = async ({
+  toEmail,
+  recipientName,
+  donorName,
+  donorPhone,
+  isDirectoryDonor = false,
+  patientName,
+  bloodGroupRequired,
+  hospitalName,
+  urgency,
+  message,
+  requesterName,
+  requesterPhone
+}) => {
+  if (!toEmail || !String(toEmail).includes('@')) {
+    return { success: false, skipped: true };
+  }
+
+  const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',')[0].trim() : 'http://localhost:5173';
+  const title = isDirectoryDonor
+    ? `Directory Donor Contact Request (${escapeHtml(bloodGroupRequired)})`
+    : `Blood Contact Request (${escapeHtml(bloodGroupRequired)})`;
+
+  const intro = isDirectoryDonor
+    ? `<p>Hello <strong>${escapeHtml(recipientName || 'Admin Coordinator')}</strong>,</p>
+       <p><strong>${escapeHtml(requesterName)}</strong> (${escapeHtml(requesterPhone || 'No phone')}) requested contact with directory donor <strong>${escapeHtml(donorName)}</strong> (Phone: <strong>${escapeHtml(donorPhone)}</strong>).</p>`
+    : `<p>Dear <strong>${escapeHtml(donorName)}</strong>,</p>
+       <p><strong>${escapeHtml(requesterName)}</strong> has sent you a verified blood contact request on Blood Hero.</p>`;
+
+  const bodyHtml = `
+    ${intro}
+    <ul>
+      <li><strong>Patient:</strong> ${escapeHtml(patientName)}</li>
+      <li><strong>Blood Group Needed:</strong> ${escapeHtml(bloodGroupRequired)}</li>
+      <li><strong>Hospital:</strong> ${escapeHtml(hospitalName)}</li>
+      <li><strong>Urgency:</strong> <span style="color: #BB2B29; font-weight: bold;">${escapeHtml(urgency)}</span></li>
+    </ul>
+    <p><strong>Message:</strong></p>
+    <div style="background: #FFE8E8; padding: 14px; border-radius: 10px; border-left: 4px solid #BB2B29;">
+      ${escapeHtml(message).replace(/\n/g, '<br>')}
+    </div>
+  `;
+
+  const html = getHtmlTemplate({
+    title,
+    bodyHtml,
+    ctaText: isDirectoryDonor ? 'Review in Admin Console' : 'Respond in Dashboard',
+    ctaUrl: isDirectoryDonor ? `${clientUrl}/admin` : `${clientUrl}/dashboard?tab=contact-requests`
+  });
+
+  if (isSmtpConfigured()) {
+    try {
+      const transporter = getTransporter();
+      await transporter.sendMail({
+        from: getFromAddress(),
+        to: toEmail,
+        subject: `[Blood Hero] ${bloodGroupRequired} Contact Request for ${patientName}`,
+        html
+      });
+      return { success: true, delivered: true };
+    } catch (err) {
+      console.error('Donor contact email sending error:', err.message);
+    }
+  }
+
+  console.log(`📧 [DEV EMAIL] Donor contact request alert for ${toEmail} (${bloodGroupRequired} - ${patientName})`);
+  return { success: true, delivered: false };
+};
+
+/**
  * Diagnostic test email method
  */
 const sendTestEmail = async (targetEmail) => {
@@ -362,6 +444,7 @@ module.exports = {
   sendOtpEmail,
   sendUrgentBloodAlert,
   sendContactInquiryEmail,
+  sendDonorContactRequestEmail,
   sendTestEmail,
   verifySmtpConnection,
   isSmtpConfigured,

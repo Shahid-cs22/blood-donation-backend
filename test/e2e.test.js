@@ -210,7 +210,7 @@ async function runE2ETests() {
     assert.ok(completeRes.data.donation.certificateNumber.startsWith('CERT-'), 'Certificate should be generated');
     console.log('9. Donation Scheduling & Completion Certificate: ✅ Passed');
 
-    // 8. Contact Request against Imported Directory Donor without userId
+    // 8. Contact Request against Imported Directory Donor without userId (+ masking & Admin coordination)
     directoryDonor = await Donor.findOne({ source: 'firebase-rtdb', userId: { $exists: false } }).lean();
     assert.ok(directoryDonor, 'Imported directory donor without userId should exist');
     const crRes = await request(
@@ -227,7 +227,28 @@ async function runE2ETests() {
       userToken
     );
     assert.strictEqual(crRes.status, 201, `Directory donor contact request failed: ${crRes.data?.message}`);
-    console.log('10. Contact Request for Directory Donor (Null-safe userId): ✅ Passed');
+
+    const myCrPending = await request('GET', '/api/contact-requests/me', null, userToken);
+    assert.strictEqual(myCrPending.status, 200);
+    const pendingOut = myCrPending.data.outgoing.find((c) => c._id === crRes.data.contactRequest._id);
+    assert.ok(pendingOut && !pendingOut.donorId.mobileNumber, 'Phone must be masked while Pending');
+
+    const adminCrList = await request('GET', '/api/contact-requests/admin', null, adminToken);
+    assert.strictEqual(adminCrList.status, 200);
+    assert.ok(adminCrList.data.requests.some((c) => c._id === crRes.data.contactRequest._id));
+
+    const acceptCr = await request(
+      'PATCH',
+      `/api/contact-requests/${crRes.data.contactRequest._id}/respond`,
+      { status: 'Accepted' },
+      adminToken
+    );
+    assert.strictEqual(acceptCr.status, 200, `Admin accept failed: ${acceptCr.data?.message}`);
+
+    const myCrAccepted = await request('GET', '/api/contact-requests/me', null, userToken);
+    const acceptedOut = myCrAccepted.data.outgoing.find((c) => c._id === crRes.data.contactRequest._id);
+    assert.strictEqual(acceptedOut.donorId.mobileNumber, directoryDonor.mobileNumber, 'Phone must be revealed after Accepted');
+    console.log('10. Contact Request for Directory Donor (Privacy Mask + Admin Accept): ✅ Passed');
 
     // 9. Camp Creation (Admin, including city->district fallback) & User Registration / Cancellation
     const campRes = await request(
