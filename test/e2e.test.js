@@ -70,6 +70,8 @@ async function runE2ETests() {
     const health = await request('GET', '/api/health');
     assert.strictEqual(health.status, 200, 'Health endpoint should return 200');
     assert.strictEqual(health.data.database, 'connected', 'Database must be connected');
+    assert.strictEqual(typeof health.data.emailConfigured, 'boolean', 'Health must expose emailConfigured flag');
+    assert.ok(Array.isArray(health.data.emailTransports), 'Health must expose emailTransports array');
     console.log('1. Health & MongoDB Connectivity: ✅ Passed');
 
     // 2. Temporary E2E Admin Login & Dashboard Analytics

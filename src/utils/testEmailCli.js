@@ -14,7 +14,9 @@ async function runTest() {
   const config = await verifyEmailConfiguration();
   if (!config.configured) {
     console.error(`❌ ${config.error}`);
-    console.error('Set RESEND_API_KEY and EMAIL_FROM (or EMAIL_HOST, EMAIL_USER, EMAIL_PASS) in backend/.env.');
+    console.error(
+      'Set BREVO_API_KEY + EMAIL_FROM, EMAIL_WEBHOOK_URL, RESEND_API_KEY + EMAIL_FROM, or SMTP credentials in backend/.env.'
+    );
     process.exitCode = 1;
     return;
   }

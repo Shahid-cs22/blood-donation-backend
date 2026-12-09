@@ -10,6 +10,7 @@ const {
   sendEmail
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
+const Donor = require('../src/models/Donor');
 const OTP = require('../src/models/OTP');
 const {
   generate6DigitOtp,
@@ -17,6 +18,7 @@ const {
   register,
   verifyEmail,
   resendOtp,
+  forgotPassword,
   resetPassword
 } = require('../src/controllers/authController');
 const {
@@ -465,6 +467,132 @@ test('Email service - supports Brevo HTTPS API and Apps Script webhook fallback 
       else process.env[k] = prev[k];
     }
     global.fetch = prevFetch;
+  }
+});
+
+test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifies user on reset', async () => {
+  const createMockRes = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (payload) => {
+      res.body = payload;
+      return res;
+    };
+    return res;
+  };
+
+  const orig = {
+    userFindOne: User.findOne,
+    userFindById: User.findById,
+    userCreate: User.create,
+    donorFindOne: Donor.findOne,
+    otpFindOne: OTP.findOne,
+    otpDeleteMany: OTP.deleteMany,
+    otpCreate: OTP.create,
+    fetch: global.fetch
+  };
+  const prevEnv = {
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+    EMAIL_WEBHOOK_URL: process.env.EMAIL_WEBHOOK_URL,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    EMAIL_HOST: process.env.EMAIL_HOST,
+    EMAIL_USER: process.env.EMAIL_USER,
+    EMAIL_PASS: process.env.EMAIL_PASS
+  };
+
+  try {
+    delete process.env.RESEND_API_KEY;
+    delete process.env.EMAIL_WEBHOOK_URL;
+    delete process.env.EMAIL_HOST;
+    delete process.env.EMAIL_USER;
+    delete process.env.EMAIL_PASS;
+    process.env.BREVO_API_KEY = 'xkeysib-donor-test';
+    process.env.EMAIL_FROM = '"Blood Hero" <sender@example.com>';
+
+    const sentRecipients = [];
+    global.fetch = async (_url, options) => {
+      const payload = JSON.parse(options.body);
+      sentRecipients.push(payload.to?.[0]?.email);
+      return { ok: true, status: 201, json: async () => ({ messageId: 'brevo-donor-otp' }) };
+    };
+
+    const createdOtps = [];
+    let linkedSaved = false;
+    User.findOne = async () => null;
+    Donor.findOne = async ({ email }) => {
+      if (email !== 'donor-only@example.com') return null;
+      return {
+        name: 'Directory Donor',
+        mobileNumber: '9876543210',
+        dateOfBirth: new Date('1998-01-01'),
+        gender: 'Not Specified',
+        district: 'Kanyakumari',
+        city: 'Nagercoil',
+        userId: null,
+        save: async () => { linkedSaved = true; }
+      };
+    };
+    User.create = async (doc) => ({ _id: 'new_user_1', ...doc, isSuspended: false });
+    OTP.deleteMany = async () => ({ deletedCount: 0 });
+    OTP.create = async (doc) => {
+      createdOtps.push(doc);
+      return doc;
+    };
+
+    const forgotRes = createMockRes();
+    await forgotPassword(
+      { body: { email: 'Donor-Only@example.com' } },
+      forgotRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(forgotRes.statusCode, 200);
+    assert.strictEqual(forgotRes.body.emailDelivered, true);
+    assert.strictEqual(linkedSaved, true);
+    assert.strictEqual(createdOtps.length, 1);
+    assert.strictEqual(createdOtps[0].email, 'donor-only@example.com');
+    assert.strictEqual(createdOtps[0].purpose, 'RESET_PASSWORD');
+    assert.deepStrictEqual(sentRecipients, ['donor-only@example.com']);
+
+    // Verify resetPassword sets isEmailVerified = true for previously unverified users
+    let userSaved = false;
+    const unverifiedUser = {
+      _id: 'user_unverified',
+      email: 'unverified@example.com',
+      isEmailVerified: false,
+      isSuspended: false,
+      password: 'oldPassword',
+      save: async () => { userSaved = true; }
+    };
+    User.findOne = async () => unverifiedUser;
+    OTP.findOne = async () => ({ email: 'unverified@example.com', otp: '123456', purpose: 'RESET_PASSWORD' });
+
+    const resetRes = createMockRes();
+    await resetPassword(
+      { body: { email: 'unverified@example.com', otp: '123456', newPassword: 'NewPassword@1' } },
+      resetRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(resetRes.statusCode, 200);
+    assert.strictEqual(userSaved, true);
+    assert.strictEqual(unverifiedUser.isEmailVerified, true);
+    assert.strictEqual(unverifiedUser.password, 'NewPassword@1');
+  } finally {
+    User.findOne = orig.userFindOne;
+    User.findById = orig.userFindById;
+    User.create = orig.userCreate;
+    Donor.findOne = orig.donorFindOne;
+    OTP.findOne = orig.otpFindOne;
+    OTP.deleteMany = orig.otpDeleteMany;
+    OTP.create = orig.otpCreate;
+    global.fetch = orig.fetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 

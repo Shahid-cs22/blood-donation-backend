@@ -12,7 +12,11 @@ dotenv.config();
 
 const connectDB = require('./src/config/db');
 const errorHandler = require('./src/middleware/errorHandler');
-const { verifyEmailConfiguration } = require('./src/services/emailService');
+const {
+  verifyEmailConfiguration,
+  isAnyEmailConfigured,
+  getConfiguredTransports
+} = require('./src/services/emailService');
 
 // Route files
 const authRoutes = require('./src/routes/authRoutes');
@@ -103,6 +107,8 @@ app.get('/api/health', (req, res) => {
     status: isDbConnected ? 'healthy' : 'degraded',
     database: isDbConnected ? 'connected' : 'disconnected',
     dbReadyState: readyState,
+    emailConfigured: isAnyEmailConfigured(),
+    emailTransports: getConfiguredTransports(),
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     environment: process.env.NODE_ENV

@@ -582,6 +582,7 @@ module.exports = {
   sendDonorContactRequestEmail,
   sendTestEmail,
   verifyEmailConfiguration,
+  getConfiguredTransports,
   isEmailApiConfigured,
   isBrevoConfigured,
   isWebhookConfigured,

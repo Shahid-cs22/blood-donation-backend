@@ -17,6 +17,44 @@ const VALID_OTP_PURPOSES = ['VERIFY_EMAIL', 'LOGIN_2FA', 'RESET_PASSWORD'];
 
 const normalizeEmailValue = (email) => String(email || '').toLowerCase().trim();
 
+const resolveUserByEmailOrDonor = async (normalizedEmail, { createIfDonorOnly = false } = {}) => {
+  let user = await User.findOne({ email: normalizedEmail });
+  if (user) return user;
+
+  const donor = await Donor.findOne({ email: normalizedEmail });
+  if (!donor) return null;
+
+  if (donor.userId) {
+    user = await User.findById(donor.userId);
+    if (user) return user;
+  }
+
+  if (!createIfDonorOnly) return null;
+
+  const randomPassword = crypto.randomBytes(24).toString('hex');
+  user = await User.create({
+    name: donor.name,
+    email: normalizedEmail,
+    mobileNumber: donor.mobileNumber,
+    password: randomPassword,
+    dateOfBirth: donor.dateOfBirth,
+    gender: donor.gender === 'Not Specified' ? 'Prefer not to say' : donor.gender,
+    location: {
+      state: donor.state || '',
+      district: donor.district || '',
+      city: donor.city || '',
+      address: donor.area || ''
+    },
+    role: 'user',
+    isEmailVerified: false,
+    termsAgreed: true
+  });
+
+  donor.userId = user._id;
+  await donor.save();
+  return user;
+};
+
 // Generate cryptographically random 6-digit numeric OTP
 const generate6DigitOtp = () => {
   return crypto.randomInt(100000, 1000000).toString();
@@ -330,7 +368,11 @@ exports.resendOtp = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: normalizeEmailValue(email) });
+    const normalizedEmail = normalizeEmailValue(email);
+    const user =
+      purpose === 'RESET_PASSWORD'
+        ? await resolveUserByEmailOrDonor(normalizedEmail, { createIfDonorOnly: true })
+        : await User.findOne({ email: normalizedEmail });
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -352,12 +394,13 @@ exports.resendOtp = async (req, res, next) => {
       });
     }
 
-    const { otpCode, isDelivered } = await issueAndSendOtp(user.email, purpose);
+    const otpTargetEmail = purpose === 'RESET_PASSWORD' ? normalizedEmail : user.email;
+    const { otpCode, isDelivered } = await issueAndSendOtp(otpTargetEmail, purpose);
 
     res.status(200).json({
       success: true,
       message: isDelivered
-        ? `A fresh verification code has been sent to ${user.email}.`
+        ? `A fresh verification code has been sent to ${otpTargetEmail}.`
         : getOtpDeliveryFailureMessage('Fresh verification code generated; use the on-screen code.'),
       emailDelivered: isDelivered,
       devOtp: getDevelopmentOtp(otpCode, isDelivered)
@@ -383,7 +426,8 @@ exports.forgotPassword = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: normalizeEmailValue(email) });
+    const normalizedEmail = normalizeEmailValue(email);
+    const user = await resolveUserByEmailOrDonor(normalizedEmail, { createIfDonorOnly: true });
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -398,7 +442,7 @@ exports.forgotPassword = async (req, res, next) => {
       });
     }
 
-    const { otpCode, isDelivered } = await issueAndSendOtp(user.email, 'RESET_PASSWORD');
+    const { otpCode, isDelivered } = await issueAndSendOtp(normalizedEmail, 'RESET_PASSWORD');
 
     res.status(200).json({
       success: true,
@@ -437,7 +481,7 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     const normalizedEmail = normalizeEmailValue(email);
-    const user = await User.findOne({ email: normalizedEmail });
+    const user = await resolveUserByEmailOrDonor(normalizedEmail);
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -461,8 +505,11 @@ exports.resetPassword = async (req, res, next) => {
       });
     }
 
-    // Update password (pre-save hook hashes with bcrypt)
+    // Update password (pre-save hook hashes with bcrypt) and confirm email ownership
     user.password = newPassword;
+    if (!user.isEmailVerified) {
+      user.isEmailVerified = true;
+    }
     await user.save();
 
     await OTP.deleteMany({ email: normalizedEmail, purpose: 'RESET_PASSWORD' });
