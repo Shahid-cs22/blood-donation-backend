@@ -1,35 +1,109 @@
+const nodemailer = require('nodemailer');
+
 const RESEND_API_URL = 'https://api.resend.com/emails';
+const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 
 const getResendApiKey = () => (process.env.RESEND_API_KEY || '').trim();
+const getBrevoApiKey = () => (process.env.BREVO_API_KEY || '').trim();
+const getWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || '').trim();
+const getWebhookSecret = () => (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
 const getFromAddress = () => (process.env.EMAIL_FROM || '').trim();
+
+const getSmtpConfig = () => ({
+  host: (process.env.EMAIL_HOST || '').trim(),
+  port: Number(process.env.EMAIL_PORT || 587),
+  secure: process.env.EMAIL_SECURE === 'true',
+  user: (process.env.EMAIL_USER || '').trim(),
+  pass: (process.env.EMAIL_PASS || '').trim()
+});
+
+const parseSenderIdentity = (rawSender) => {
+  const value = String(rawSender || '').trim();
+  if (!value) return null;
+
+  const angleMatch = value.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
+  if (angleMatch && angleMatch[2].includes('@')) {
+    return {
+      name: angleMatch[1].trim() || 'Blood Hero',
+      email: angleMatch[2].trim()
+    };
+  }
+
+  if (value.includes('@')) {
+    return { name: 'Blood Hero', email: value };
+  }
+
+  return null;
+};
+
+const getBrevoSender = () => {
+  const fromSender = parseSenderIdentity(getFromAddress());
+  if (fromSender) return fromSender;
+
+  const smtpUser = getSmtpConfig().user;
+  return smtpUser ? { name: 'Blood Hero', email: smtpUser } : null;
+};
+
 const isEmailApiConfigured = () => Boolean(getResendApiKey() && getFromAddress());
+const isBrevoConfigured = () => Boolean(getBrevoApiKey() && getBrevoSender());
+const isWebhookConfigured = () => Boolean(getWebhookUrl());
+
+const isSmtpConfigured = () => {
+  const cfg = getSmtpConfig();
+  return Boolean(cfg.host && cfg.user && cfg.pass);
+};
+
+const getConfiguredTransports = () => {
+  const transports = [];
+  if (isEmailApiConfigured()) transports.push('resend');
+  if (isBrevoConfigured()) transports.push('brevo');
+  if (isWebhookConfigured()) transports.push('webhook');
+  if (isSmtpConfigured()) transports.push('smtp');
+  return transports;
+};
+
+const isAnyEmailConfigured = () => getConfiguredTransports().length > 0;
+
+const getSmtpFromAddress = () => {
+  const configuredFrom = getFromAddress();
+  if (configuredFrom) return configuredFrom;
+  const { user } = getSmtpConfig();
+  return user ? `"Blood Hero" <${user}>` : '';
+};
+
 const isDevelopmentEmailFallbackEnabled = () =>
   process.env.NODE_ENV === 'development' && process.env.ALLOW_DEV_EMAIL_FALLBACK === 'true';
 
 const getEmailConfigurationError = () => {
+  if (isAnyEmailConfigured()) return null;
+
   const missing = [];
   if (!getResendApiKey()) missing.push('RESEND_API_KEY');
   if (!getFromAddress()) missing.push('EMAIL_FROM');
-  return missing.length ? `Email delivery is not configured. Set ${missing.join(' and ')}.` : null;
+  return `Email delivery is not configured. Set BREVO_API_KEY + EMAIL_FROM, EMAIL_WEBHOOK_URL, or ${missing.join(' and ')} (or configure EMAIL_HOST, EMAIL_USER, and EMAIL_PASS for SMTP fallback).`;
 };
 
-/** Report email API configuration without sending a message. */
+/** Report active email transport configuration without sending a message. */
 const verifyEmailConfiguration = async () => {
-  const error = getEmailConfigurationError();
-  if (error) {
-    console.warn(`ℹ️  [Email API] ${error}`);
+  const transports = getConfiguredTransports();
+
+  if (transports.length === 0) {
+    const error = getEmailConfigurationError();
+    console.warn(`ℹ️  [Email] ${error}`);
     return { configured: false, status: 'unconfigured', error };
   }
 
-  console.log('✅ [Email API] Resend credentials and sender address are configured.');
-  return { configured: true, status: 'configured' };
+  const transportLabel =
+    transports.length === 2 && transports[0] === 'resend' && transports[1] === 'smtp'
+      ? 'resend+smtp-fallback'
+      : transports.join('+');
+
+  console.log(`✅ [Email] Configured transports (${transportLabel}).`);
+  return { configured: true, status: 'configured', transport: transportLabel, transports };
 };
 
 /** Send one email through Resend's HTTPS API. */
-const sendEmail = async ({ to, subject, html }) => {
-  const configError = getEmailConfigurationError();
-  if (configError) return { success: false, delivered: false, error: configError };
-
+const sendViaResend = async ({ to, subject, html }) => {
   try {
     const response = await fetch(RESEND_API_URL, {
       method: 'POST',
@@ -51,6 +125,160 @@ const sendEmail = async ({ to, subject, html }) => {
   } catch (err) {
     return { success: false, delivered: false, error: err.message || 'Email API request failed.' };
   }
+};
+
+/** Send one email through Brevo's HTTPS transactional API (supports verified single Gmail sender). */
+const sendViaBrevo = async ({ to, subject, html }) => {
+  const sender = getBrevoSender();
+  if (!sender) {
+    return { success: false, delivered: false, error: 'Brevo sender email is not configured.' };
+  }
+
+  try {
+    const response = await fetch(BREVO_API_URL, {
+      method: 'POST',
+      headers: {
+        'api-key': getBrevoApiKey(),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({
+        sender,
+        to: [{ email: to }],
+        subject,
+        htmlContent: html
+      })
+    });
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const message = result.message || result.error || `Brevo API request failed (${response.status}).`;
+      return { success: false, delivered: false, error: message };
+    }
+
+    return { success: true, delivered: true, messageId: result.messageId || null };
+  } catch (err) {
+    return { success: false, delivered: false, error: err.message || 'Brevo API request failed.' };
+  }
+};
+
+/** Send one email through a Google Apps Script / HTTPS mail webhook. */
+const sendViaWebhook = async ({ to, subject, html }) => {
+  try {
+    const secret = getWebhookSecret();
+    const payload = {
+      to,
+      subject,
+      html,
+      from: getSmtpFromAddress() || getFromAddress(),
+      ...(secret ? { secret } : {})
+    };
+
+    const response = await fetch(getWebhookUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify(payload)
+    });
+
+    const text = await response.text().catch(() => '');
+    let result = {};
+    try {
+      result = text ? JSON.parse(text) : {};
+    } catch {
+      result = {};
+    }
+
+    if (!response.ok || result.ok === false || result.success === false) {
+      const message =
+        result.error || result.message || `Email webhook request failed (${response.status}).`;
+      return { success: false, delivered: false, error: message };
+    }
+
+    return { success: true, delivered: true, messageId: result.messageId || 'apps-script-webhook' };
+  } catch (err) {
+    return { success: false, delivered: false, error: err.message || 'Email webhook request failed.' };
+  }
+};
+
+/** Send one email through Nodemailer SMTP fallback. */
+const sendViaSmtp = async ({ to, subject, html }, transportOverride = null) => {
+  try {
+    const cfg = getSmtpConfig();
+    const transporter =
+      transportOverride ||
+      nodemailer.createTransport({
+        host: cfg.host,
+        port: cfg.port,
+        secure: cfg.secure,
+        auth: { user: cfg.user, pass: cfg.pass },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000
+      });
+
+    const info = await transporter.sendMail({
+      from: getSmtpFromAddress(),
+      to,
+      subject,
+      html
+    });
+
+    return { success: true, delivered: true, messageId: info?.messageId || null };
+  } catch (err) {
+    return { success: false, delivered: false, error: err.message || 'SMTP delivery failed.' };
+  }
+};
+
+/**
+ * Send one email across configured HTTPS providers (Resend -> Brevo -> Webhook)
+ * and fall back to Nodemailer SMTP when configured.
+ */
+const sendEmail = async ({ to, subject, html }, options = {}) => {
+  const pipeline = [];
+  if (isEmailApiConfigured()) {
+    pipeline.push({ label: 'Resend', send: () => sendViaResend({ to, subject, html }) });
+  }
+  if (isBrevoConfigured()) {
+    pipeline.push({ label: 'Brevo', send: () => sendViaBrevo({ to, subject, html }) });
+  }
+  if (isWebhookConfigured()) {
+    pipeline.push({ label: 'Webhook', send: () => sendViaWebhook({ to, subject, html }) });
+  }
+  if (isSmtpConfigured()) {
+    pipeline.push({
+      label: 'SMTP',
+      send: () => sendViaSmtp({ to, subject, html }, options.smtpTransporter)
+    });
+  }
+
+  if (pipeline.length === 0) {
+    return { success: false, delivered: false, error: getEmailConfigurationError() };
+  }
+
+  const failures = [];
+  for (let i = 0; i < pipeline.length; i += 1) {
+    const step = pipeline[i];
+    const result = await step.send();
+    if (result.delivered) {
+      return result;
+    }
+
+    failures.push({ label: step.label, error: result.error });
+    if (i < pipeline.length - 1) {
+      console.warn(
+        `⚠️ [Email] ${step.label} failed (${result.error}); attempting ${pipeline[i + 1].label} fallback...`
+      );
+    }
+  }
+
+  const errorMessage =
+    failures.length === 1
+      ? failures[0].error
+      : failures.map((item) => `${item.label}: ${item.error}`).join('; ');
+
+  return { success: false, delivered: false, error: errorMessage };
 };
 
 const logDevEmail = ({ to, subject, purpose }) => {
@@ -310,7 +538,7 @@ const sendDonorContactRequestEmail = async ({
  * Diagnostic test email method
  */
 const sendTestEmail = async (targetEmail) => {
-  if (!isEmailApiConfigured()) {
+  if (!isAnyEmailConfigured()) {
     return {
       success: false,
       message: getEmailConfigurationError()
@@ -320,8 +548,8 @@ const sendTestEmail = async (targetEmail) => {
   const title = 'Test Email from Blood Hero System';
   const bodyHtml = `
     <p>Congratulations!</p>
-    <p>Your Resend email API configuration is working properly.</p>
-    <p>Your platform is now fully capable of dispatching verification OTPs and urgent emergency alerts.</p>
+    <p>Your Blood Hero email transport configuration is working properly.</p>
+    <p>Your platform is now capable of dispatching verification OTPs and urgent emergency alerts.</p>
   `;
 
   const html = getHtmlTemplate({ title, bodyHtml });
@@ -332,10 +560,10 @@ const sendTestEmail = async (targetEmail) => {
       subject: '✅ [Blood Hero] Email API Diagnostic Test Email',
       html
     });
-    if (!result.success) throw new Error(result.error || 'Email API request failed.');
+    if (!result.success) throw new Error(result.error || 'Email delivery failed.');
     return {
       success: true,
-      message: `Test email accepted by Resend for ${targetEmail}`,
+      message: `Test email accepted for ${targetEmail}`,
       messageId: result.messageId
     };
   } catch (err) {
@@ -355,6 +583,10 @@ module.exports = {
   sendTestEmail,
   verifyEmailConfiguration,
   isEmailApiConfigured,
+  isBrevoConfigured,
+  isWebhookConfigured,
+  isSmtpConfigured,
+  isAnyEmailConfigured,
   sendEmail
 };
 

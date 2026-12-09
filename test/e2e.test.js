@@ -308,7 +308,41 @@ async function runE2ETests() {
     assert.strictEqual(campCancel.status, 200);
     console.log('11. Camp Creation, Registration & Cancellation: ✅ Passed');
 
-    console.log('\n🎉 ALL 11 END-TO-END WORKFLOW TESTS PASSED!');
+    // 12. Verified Resend Rejection, Forgot Password, Resend Reset OTP, Reset Password & Re-Login
+    const badResend = await request('POST', '/api/auth/resend-otp', {
+      email: testEmail,
+      purpose: 'VERIFY_EMAIL'
+    });
+    assert.strictEqual(badResend.status, 400, 'Already-verified VERIFY_EMAIL resend must return 400');
+
+    const forgotRes = await request('POST', '/api/auth/forgot-password', { email: testEmail });
+    assert.strictEqual(forgotRes.status, 200, `Forgot password failed: ${forgotRes.data?.message}`);
+
+    const resendResetRes = await request('POST', '/api/auth/resend-otp', {
+      email: testEmail,
+      purpose: 'RESET_PASSWORD'
+    });
+    assert.strictEqual(resendResetRes.status, 200, `Resend reset OTP failed: ${resendResetRes.data?.message}`);
+
+    const resetOtpDoc = await OTP.findOne({ email: testEmail, purpose: 'RESET_PASSWORD' }).lean();
+    assert.ok(resetOtpDoc && resetOtpDoc.otp, 'Password reset OTP must exist in MongoDB');
+
+    const newPassword = 'ResetPassword@456';
+    const resetRes = await request('POST', '/api/auth/reset-password', {
+      email: testEmail,
+      otp: resetOtpDoc.otp,
+      newPassword
+    });
+    assert.strictEqual(resetRes.status, 200, `Reset password failed: ${resetRes.data?.message}`);
+
+    const reloginRes = await request('POST', '/api/auth/login', {
+      email: testEmail,
+      password: newPassword
+    });
+    assert.strictEqual(reloginRes.status, 200, `Login with new password failed: ${reloginRes.data?.message}`);
+    console.log('12. Forgot Password, Resend OTP & Password Reset: ✅ Passed');
+
+    console.log('\n🎉 ALL 12 END-TO-END WORKFLOW TESTS PASSED!');
   } finally {
     // Clean up all test records so production DB stays pristine
     if (createdUserId) {

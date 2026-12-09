@@ -100,18 +100,30 @@
 
 ## 📧 Email Configuration
 
-Blood Hero sends OTP verification codes, urgent blood alerts, donor contact requests, and contact inquiries through the Resend HTTPS email API. This works on Render Free, where outbound SMTP ports are blocked.
+Blood Hero sends OTP verification codes, urgent blood alerts, donor contact requests, and contact inquiries over HTTPS so it works on Render Free (where outbound SMTP ports are blocked), with automatic local SMTP fallback.
 
-1. Create a Resend account and verify a domain you control. A Gmail address cannot be used as the sender for this integration.
-2. Create a sending-only Resend API key, restricted to the verified sending domain.
-3. Set these variables in local `backend/.env` and in **Render → your service → Environment**:
-   ```env
-   RESEND_API_KEY=re_your_resend_api_key
-   EMAIL_FROM="Blood Hero Organization" <no-reply@your-verified-domain.com>
-   ```
-4. Set `NODE_ENV=production` in Render, save the environment, and deploy the service.
-
-The sender address must belong to the verified domain. See [Resend's Node.js guide](https://resend.com/nodejs) and [domain setup instructions](https://resend.com/docs/dashboard/domains/introduction).
+Supported delivery options (in priority order):
+1. **Brevo HTTPS API (Recommended for Gmail senders on Render Free)**:
+   - Verify your Gmail address under **Brevo → Senders & IP → Add a Sender** (no custom domain required, 300 free emails/day).
+   - Set `BREVO_API_KEY` and `EMAIL_FROM="Blood Hero, Nagercoil" <your_gmail@gmail.com>` in **Render → Environment** and set `NODE_ENV=production`.
+2. **Google Apps Script Gmail Webhook (100% free via your own Gmail account)**:
+   - In Google Apps Script (`script.google.com` signed in with your Gmail), deploy a Web App (`Execute as: Me`, `Who has access: Anyone`) using:
+     ```javascript
+     function doPost(e) {
+       var data = JSON.parse(e.postData.contents);
+       var expectedSecret = 'CHANGE_TO_MATCH_EMAIL_WEBHOOK_SECRET';
+       if (expectedSecret && data.secret !== expectedSecret) {
+         return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Unauthorized' }))
+           .setMimeType(ContentService.MimeType.JSON);
+       }
+       MailApp.sendEmail({ to: data.to, subject: data.subject, htmlBody: data.html });
+       return ContentService.createTextOutput(JSON.stringify({ ok: true }))
+         .setMimeType(ContentService.MimeType.JSON);
+     }
+     ```
+   - Set `EMAIL_WEBHOOK_URL` and `EMAIL_WEBHOOK_SECRET` in Render Environment.
+3. **Resend HTTPS API**: Set `RESEND_API_KEY` + a verified custom-domain `EMAIL_FROM`.
+4. **Nodemailer SMTP Fallback (Local dev)**: Set `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_SECURE`, `EMAIL_USER`, and `EMAIL_PASS` in local `backend/.env`.
 
 ### Development Fallback
 Without valid email API settings, local development can fall back to the backend terminal. Set `ALLOW_DEV_EMAIL_FALLBACK=true` only in your local `.env` to enable that behavior and show the OTP in the local verification screen. Do not set this on Render. The guard requires both this explicit flag and `NODE_ENV=development`, so a misconfigured Render `NODE_ENV` alone cannot expose or log OTPs. Configure the API key and sender before relying on email verification.

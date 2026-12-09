@@ -12,9 +12,23 @@ const generateToken = (id) => {
   });
 };
 
-// Generate 6-digit numeric OTP
+const OTP_EXPIRY_MS = 10 * 60 * 1000;
+const VALID_OTP_PURPOSES = ['VERIFY_EMAIL', 'LOGIN_2FA', 'RESET_PASSWORD'];
+
+const normalizeEmailValue = (email) => String(email || '').toLowerCase().trim();
+
+// Generate cryptographically random 6-digit numeric OTP
 const generate6DigitOtp = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
+};
+
+const findValidOtp = (email, otp, purpose) => {
+  return OTP.findOne({
+    email: normalizeEmailValue(email),
+    otp: String(otp || '').trim(),
+    purpose,
+    createdAt: { $gte: new Date(Date.now() - OTP_EXPIRY_MS) }
+  });
 };
 
 const isDevelopmentOtpResponseEnabled = () =>
@@ -66,11 +80,18 @@ exports.register = async (req, res, next) => {
       });
     }
 
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = normalizeEmailValue(email);
 
     // Check if user already exists
     const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
+      if (existingUser.isSuspended) {
+        return res.status(403).json({
+          success: false,
+          message: 'Your account is suspended. Please contact platform administration.'
+        });
+      }
+
       if (existingUser.isEmailVerified) {
         return res.status(400).json({
           success: false,
@@ -149,11 +170,23 @@ exports.verifyEmail = async (req, res, next) => {
       });
     }
 
-    const otpRecord = await OTP.findOne({
-      email: email.toLowerCase(),
-      otp: otp.trim(),
-      purpose: 'VERIFY_EMAIL'
-    });
+    const normalizedEmail = normalizeEmailValue(email);
+    const existingUser = await User.findOne({ email: normalizedEmail });
+    if (!existingUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User account not found.'
+      });
+    }
+
+    if (existingUser.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is suspended. Please contact platform administration.'
+      });
+    }
+
+    const otpRecord = await findValidOtp(normalizedEmail, otp, 'VERIFY_EMAIL');
 
     if (!otpRecord) {
       return res.status(400).json({
@@ -163,21 +196,14 @@ exports.verifyEmail = async (req, res, next) => {
     }
 
     // Mark user as verified
-    const user = await User.findOneAndUpdate(
-      { email: email.toLowerCase() },
+    const user = await User.findByIdAndUpdate(
+      existingUser._id,
       { isEmailVerified: true },
       { new: true }
     );
 
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User account not found.'
-      });
-    }
-
     // Cleanup OTP
-    await OTP.deleteMany({ email: email.toLowerCase(), purpose: 'VERIFY_EMAIL' });
+    await OTP.deleteMany({ email: normalizedEmail, purpose: 'VERIFY_EMAIL' });
 
     // Generate JWT
     const token = generateToken(user._id);
@@ -219,7 +245,7 @@ exports.login = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    const user = await User.findOne({ email: normalizeEmailValue(email) });
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -297,11 +323,32 @@ exports.resendOtp = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    if (!VALID_OTP_PURPOSES.includes(purpose)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid verification code purpose.'
+      });
+    }
+
+    const user = await User.findOne({ email: normalizeEmailValue(email) });
     if (!user) {
       return res.status(404).json({
         success: false,
         message: 'Account not found with this email.'
+      });
+    }
+
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is suspended. Please contact platform administration.'
+      });
+    }
+
+    if (purpose === 'VERIFY_EMAIL' && user.isEmailVerified) {
+      return res.status(400).json({
+        success: false,
+        message: 'This email address is already verified. Please log in.'
       });
     }
 
@@ -336,11 +383,18 @@ exports.forgotPassword = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    const user = await User.findOne({ email: normalizeEmailValue(email) });
     if (!user) {
       return res.status(404).json({
         success: false,
         message: 'No account registered with this email address.'
+      });
+    }
+
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is suspended. Please contact platform administration.'
       });
     }
 
@@ -382,11 +436,23 @@ exports.resetPassword = async (req, res, next) => {
       });
     }
 
-    const otpRecord = await OTP.findOne({
-      email: email.toLowerCase(),
-      otp: otp.trim(),
-      purpose: 'RESET_PASSWORD'
-    });
+    const normalizedEmail = normalizeEmailValue(email);
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User account not found.'
+      });
+    }
+
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is suspended. Please contact platform administration.'
+      });
+    }
+
+    const otpRecord = await findValidOtp(normalizedEmail, otp, 'RESET_PASSWORD');
 
     if (!otpRecord) {
       return res.status(400).json({
@@ -395,19 +461,11 @@ exports.resetPassword = async (req, res, next) => {
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User account not found.'
-      });
-    }
-
     // Update password (pre-save hook hashes with bcrypt)
     user.password = newPassword;
     await user.save();
 
-    await OTP.deleteMany({ email: email.toLowerCase(), purpose: 'RESET_PASSWORD' });
+    await OTP.deleteMany({ email: normalizedEmail, purpose: 'RESET_PASSWORD' });
 
     res.status(200).json({
       success: true,
@@ -450,4 +508,8 @@ exports.logout = (req, res) => {
     message: 'Logged out successfully.'
   });
 };
+
+exports.generate6DigitOtp = generate6DigitOtp;
+exports.OTP_EXPIRY_MS = OTP_EXPIRY_MS;
+exports.VALID_OTP_PURPOSES = VALID_OTP_PURPOSES;
 

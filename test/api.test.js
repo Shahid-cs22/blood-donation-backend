@@ -1,7 +1,24 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { getCompatibleDonorGroups, isCompatible } = require('../src/services/matchingService');
-const { isEmailApiConfigured, sendEmail } = require('../src/services/emailService');
+const {
+  isEmailApiConfigured,
+  isBrevoConfigured,
+  isWebhookConfigured,
+  isSmtpConfigured,
+  verifyEmailConfiguration,
+  sendEmail
+} = require('../src/services/emailService');
+const User = require('../src/models/User');
+const OTP = require('../src/models/OTP');
+const {
+  generate6DigitOtp,
+  OTP_EXPIRY_MS,
+  register,
+  verifyEmail,
+  resendOtp,
+  resetPassword
+} = require('../src/controllers/authController');
 const {
   calculateAge,
   normalizeEmail,
@@ -163,6 +180,291 @@ test('Resend email API - returns provider errors and rejects missing configurati
     if (prev.EMAIL_FROM === undefined) delete process.env.EMAIL_FROM;
     else process.env.EMAIL_FROM = prev.EMAIL_FROM;
     global.fetch = prev.fetch;
+  }
+});
+
+test('Email service - falls back to SMTP when Resend fails and supports direct SMTP', async () => {
+  const keys = ['RESEND_API_KEY', 'EMAIL_FROM', 'EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const prevFetch = global.fetch;
+
+  try {
+    process.env.RESEND_API_KEY = 're_test_key';
+    process.env.EMAIL_FROM = 'Blood Hero <no-reply@example.com>';
+    process.env.EMAIL_HOST = 'smtp.example.com';
+    process.env.EMAIL_PORT = '587';
+    process.env.EMAIL_USER = 'sender@example.com';
+    process.env.EMAIL_PASS = 'app-password';
+
+    const configSummary = await verifyEmailConfiguration();
+    assert.strictEqual(configSummary.configured, true);
+    assert.strictEqual(configSummary.transport, 'resend+smtp-fallback');
+
+    global.fetch = async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ message: 'Domain not verified' })
+    });
+
+    const sentPayloads = [];
+    const mockSmtpTransporter = {
+      sendMail: async (payload) => {
+        sentPayloads.push(payload);
+        return { messageId: 'smtp_msg_1' };
+      }
+    };
+
+    const fallbackResult = await sendEmail(
+      { to: 'donor@example.com', subject: 'OTP', html: '<p>654321</p>' },
+      { smtpTransporter: mockSmtpTransporter }
+    );
+    assert.deepStrictEqual(fallbackResult, {
+      success: true,
+      delivered: true,
+      messageId: 'smtp_msg_1'
+    });
+    assert.strictEqual(sentPayloads.length, 1);
+    assert.strictEqual(sentPayloads[0].to, 'donor@example.com');
+
+    delete process.env.RESEND_API_KEY;
+    assert.strictEqual(isEmailApiConfigured(), false);
+    assert.strictEqual(isSmtpConfigured(), true);
+
+    const directSmtpResult = await sendEmail(
+      { to: 'patient@example.com', subject: 'Alert', html: '<p>Alert</p>' },
+      { smtpTransporter: mockSmtpTransporter }
+    );
+    assert.deepStrictEqual(directSmtpResult, {
+      success: true,
+      delivered: true,
+      messageId: 'smtp_msg_1'
+    });
+    assert.strictEqual(sentPayloads.length, 2);
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    global.fetch = prevFetch;
+  }
+});
+
+test('OTP generator & auth validation rules', async () => {
+  assert.strictEqual(OTP_EXPIRY_MS, 10 * 60 * 1000);
+  for (let i = 0; i < 200; i += 1) {
+    const code = generate6DigitOtp();
+    assert.match(code, /^\d{6}$/);
+    const num = Number(code);
+    assert.ok(num >= 100000 && num <= 999999);
+  }
+
+  const createMockRes = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (payload) => {
+      res.body = payload;
+      return res;
+    };
+    return res;
+  };
+
+  const origUserFindOne = User.findOne;
+  const origOtpFindOne = OTP.findOne;
+
+  try {
+    // 1. Reject invalid resend purpose before DB lookup
+    const badPurposeRes = createMockRes();
+    await resendOtp(
+      { body: { email: 'user@example.com', purpose: 'INVALID_PURPOSE' } },
+      badPurposeRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(badPurposeRes.statusCode, 400);
+
+    // 2. Reject resend for suspended user
+    User.findOne = async () => ({ email: 'user@example.com', isSuspended: true, isEmailVerified: false });
+    const suspendedResendRes = createMockRes();
+    await resendOtp(
+      { body: { email: 'user@example.com', purpose: 'VERIFY_EMAIL' } },
+      suspendedResendRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(suspendedResendRes.statusCode, 403);
+
+    // 3. Reject VERIFY_EMAIL resend for already verified user
+    User.findOne = async () => ({ email: 'user@example.com', isSuspended: false, isEmailVerified: true });
+    const verifiedResendRes = createMockRes();
+    await resendOtp(
+      { body: { email: 'user@example.com', purpose: 'VERIFY_EMAIL' } },
+      verifiedResendRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(verifiedResendRes.statusCode, 400);
+
+    // 4. Block re-registration on suspended unverified account
+    User.findOne = async () => ({ email: 'user@example.com', isSuspended: true, isEmailVerified: false });
+    const suspendedRegRes = createMockRes();
+    await register(
+      {
+        body: {
+          name: 'Test User',
+          email: 'user@example.com',
+          mobileNumber: '9876543210',
+          password: 'Password@123'
+        }
+      },
+      suspendedRegRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(suspendedRegRes.statusCode, 403);
+
+    // 5. Ensure verifyEmail & resetPassword apply explicit createdAt cutoff
+    const otpQueries = [];
+    User.findOne = async () => ({ _id: 'user_1', email: 'user@example.com', isSuspended: false });
+    OTP.findOne = async (query) => {
+      otpQueries.push(query);
+      return null;
+    };
+
+    const verifyExpiredRes = createMockRes();
+    await verifyEmail(
+      { body: { email: 'USER@example.com', otp: '123456' } },
+      verifyExpiredRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(verifyExpiredRes.statusCode, 400);
+
+    const resetExpiredRes = createMockRes();
+    await resetPassword(
+      { body: { email: 'USER@example.com', otp: '123456', newPassword: 'NewPassword123' } },
+      resetExpiredRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(resetExpiredRes.statusCode, 400);
+
+    assert.strictEqual(otpQueries.length, 2);
+    for (const q of otpQueries) {
+      assert.strictEqual(q.email, 'user@example.com');
+      assert.ok(q.createdAt && q.createdAt.$gte instanceof Date);
+    }
+  } finally {
+    User.findOne = origUserFindOne;
+    OTP.findOne = origOtpFindOne;
+  }
+});
+
+test('Email service - supports Brevo HTTPS API and Apps Script webhook fallback chain', async () => {
+  const keys = [
+    'RESEND_API_KEY',
+    'BREVO_API_KEY',
+    'EMAIL_WEBHOOK_URL',
+    'EMAIL_WEBHOOK_SECRET',
+    'EMAIL_FROM',
+    'EMAIL_HOST',
+    'EMAIL_USER',
+    'EMAIL_PASS'
+  ];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const prevFetch = global.fetch;
+
+  try {
+    for (const k of keys) delete process.env[k];
+
+    // 1. Brevo direct delivery
+    process.env.BREVO_API_KEY = 'xkeysib-test';
+    process.env.EMAIL_FROM = '"Blood Hero, Nagercoil" <moh.shahid2004@gmail.com>';
+    assert.strictEqual(isBrevoConfigured(), true);
+    assert.strictEqual(isWebhookConfigured(), false);
+
+    let brevoReq = null;
+    global.fetch = async (url, options) => {
+      brevoReq = { url, options, body: JSON.parse(options.body) };
+      return { ok: true, status: 201, json: async () => ({ messageId: '<brevo-1>' }) };
+    };
+
+    const brevoRes = await sendEmail({
+      to: 'donor@example.com',
+      subject: 'Password Reset Code',
+      html: '<p>654321</p>'
+    });
+    assert.deepStrictEqual(brevoRes, {
+      success: true,
+      delivered: true,
+      messageId: '<brevo-1>'
+    });
+    assert.strictEqual(brevoReq.url, 'https://api.brevo.com/v3/smtp/email');
+    assert.strictEqual(brevoReq.options.headers['api-key'], 'xkeysib-test');
+    assert.deepStrictEqual(brevoReq.body.sender, {
+      name: 'Blood Hero, Nagercoil',
+      email: 'moh.shahid2004@gmail.com'
+    });
+
+    // 2. Resend + Brevo fails -> Webhook succeeds
+    process.env.RESEND_API_KEY = 're_test_key';
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/demo/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'sec_123';
+
+    const configInfo = await verifyEmailConfiguration();
+    assert.strictEqual(configInfo.configured, true);
+    assert.strictEqual(configInfo.transport, 'resend+brevo+webhook');
+
+    const calledUrls = [];
+    global.fetch = async (url, options) => {
+      calledUrls.push(url);
+      if (url.includes('resend.com')) {
+        return { ok: false, status: 403, json: async () => ({ message: 'Domain not verified' }) };
+      }
+      if (url.includes('brevo.com')) {
+        return { ok: false, status: 401, json: async () => ({ message: 'Invalid Brevo key' }) };
+      }
+      const webhookPayload = JSON.parse(options.body);
+      assert.strictEqual(webhookPayload.secret, 'sec_123');
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, messageId: 'gas_1' })
+      };
+    };
+
+    const fallbackRes = await sendEmail({
+      to: 'donor@example.com',
+      subject: 'OTP',
+      html: '<p>112233</p>'
+    });
+    assert.deepStrictEqual(fallbackRes, {
+      success: true,
+      delivered: true,
+      messageId: 'gas_1'
+    });
+    assert.strictEqual(calledUrls.length, 3);
+
+    // 3. Webhook JSON { ok: false } reports failure cleanly
+    delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: false, error: 'Unauthorized' })
+    });
+    const webhookErr = await sendEmail({
+      to: 'donor@example.com',
+      subject: 'OTP',
+      html: '<p>112233</p>'
+    });
+    assert.deepStrictEqual(webhookErr, {
+      success: false,
+      delivered: false,
+      error: 'Unauthorized'
+    });
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    global.fetch = prevFetch;
   }
 });
 

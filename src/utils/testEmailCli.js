@@ -9,12 +9,12 @@ require('dotenv').config();
 const { verifyEmailConfiguration, sendTestEmail } = require('../services/emailService');
 
 async function runTest() {
-  console.log('\n🔍 [Blood Hero] Testing Resend email configuration');
+  console.log('\n🔍 [Blood Hero] Testing email transport configuration');
 
   const config = await verifyEmailConfiguration();
   if (!config.configured) {
     console.error(`❌ ${config.error}`);
-    console.error('Set RESEND_API_KEY and EMAIL_FROM in backend/.env or the Render environment.');
+    console.error('Set RESEND_API_KEY and EMAIL_FROM (or EMAIL_HOST, EMAIL_USER, EMAIL_PASS) in backend/.env.');
     process.exitCode = 1;
     return;
   }
@@ -35,7 +35,7 @@ async function runTest() {
     return;
   }
 
-  console.log(`✅ Resend accepted the message for ${targetEmail}.`);
+  console.log(`✅ Email accepted for ${targetEmail}.`);
   if (result.messageId) console.log(`Message ID: ${result.messageId}`);
   console.log('Check the recipient inbox and Spam/Promotions folder.');
 }
