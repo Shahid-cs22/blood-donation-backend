@@ -244,6 +244,16 @@ exports.updateDonorAdmin = async (req, res, next) => {
 
     await donor.save();
 
+    if (req.body?.email !== undefined && donor.userId && donor.email) {
+      const conflictingUser = await User.findOne({
+        email: donor.email,
+        _id: { $ne: donor.userId }
+      });
+      if (!conflictingUser) {
+        await User.findByIdAndUpdate(donor.userId, { email: donor.email });
+      }
+    }
+
     res.status(200).json({
       success: true,
       message: 'Donor record updated successfully.',

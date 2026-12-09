@@ -169,14 +169,14 @@ exports.createDonor = async (req, res, next) => {
     }
 
     const age = calculateAge(dob);
-    if (age < 18) {
+    if (Number.isNaN(age) || age < 18 || age > 65) {
       return res.status(400).json({
         success: false,
-        message: `Must be at least 18 years old to register as a donor. Current age: ${age}`
+        message: `Donor age must be between 18 and 65 years. Calculated age: ${age}`
       });
     }
 
-    const donor = await Donor.create({
+    const donorPayload = {
       userId: req.user._id,
       name: req.user.name,
       email: req.user.email,
@@ -194,7 +194,19 @@ exports.createDonor = async (req, res, next) => {
       isAvailable: isAvailable !== undefined ? isAvailable : true,
       preferredContact: preferredContact || 'In-App Request',
       bio: bio || ''
-    });
+    };
+
+    const unlinkedDirectoryDonor = req.user.email
+      ? await Donor.findOne({ email: req.user.email, userId: null })
+      : null;
+
+    let donor;
+    if (unlinkedDirectoryDonor) {
+      Object.assign(unlinkedDirectoryDonor, donorPayload);
+      donor = await unlinkedDirectoryDonor.save();
+    } else {
+      donor = await Donor.create(donorPayload);
+    }
 
     res.status(201).json({
       success: true,

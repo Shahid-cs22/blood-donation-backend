@@ -37,6 +37,9 @@ verifyEmailConfiguration();
 
 const app = express();
 
+// Trust reverse proxy headers (Render / Cloudflare) for rate limiting
+app.set('trust proxy', 1);
+
 // Security HTTP headers
 app.use(helmet());
 

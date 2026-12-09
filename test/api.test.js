@@ -21,6 +21,8 @@ const {
   forgotPassword,
   resetPassword
 } = require('../src/controllers/authController');
+const { createDonor } = require('../src/controllers/donorController');
+const { updateDonorAdmin } = require('../src/controllers/adminController');
 const {
   calculateAge,
   normalizeEmail,
@@ -593,6 +595,102 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+  }
+});
+
+test('Donor registration & Admin email sync validation rules', async () => {
+  const createMockRes = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (payload) => {
+      res.body = payload;
+      return res;
+    };
+    return res;
+  };
+
+  const orig = {
+    donorFindOne: Donor.findOne,
+    donorFindById: Donor.findById,
+    donorCreate: Donor.create,
+    userFindOne: User.findOne,
+    userFindByIdAndUpdate: User.findByIdAndUpdate
+  };
+
+  try {
+    // 1. Reject donor age > 65 cleanly
+    Donor.findOne = async () => null;
+    const oldDonorRes = createMockRes();
+    await createDonor(
+      {
+        user: { _id: 'u1', name: 'Senior', email: 'senior@example.com', mobileNumber: '9999999999' },
+        body: { bloodGroup: 'O+', dateOfBirth: '1945-01-01', district: 'Kanyakumari', city: 'Nagercoil' }
+      },
+      oldDonorRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(oldDonorRes.statusCode, 400);
+    assert.match(oldDonorRes.body.message, /18 and 65/);
+
+    // 2. Claim existing unlinked directory donor matching req.user.email
+    let createCalled = false;
+    const unlinkedDoc = {
+      _id: 'donor_dir_1',
+      email: 'dir@example.com',
+      userId: null,
+      save: async function () { return this; }
+    };
+    Donor.findOne = async (query) => (query.userId === null ? unlinkedDoc : null);
+    Donor.create = async () => {
+      createCalled = true;
+      return {};
+    };
+    const claimRes = createMockRes();
+    await createDonor(
+      {
+        user: { _id: 'u2', name: 'Dir User', email: 'dir@example.com', mobileNumber: '9876543210' },
+        body: { bloodGroup: 'B+', dateOfBirth: '1998-06-15', district: 'Kanyakumari', city: 'Nagercoil' }
+      },
+      claimRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(claimRes.statusCode, 201);
+    assert.strictEqual(createCalled, false);
+    assert.strictEqual(unlinkedDoc.userId, 'u2');
+    assert.strictEqual(unlinkedDoc.bloodGroup, 'B+');
+
+    // 3. Admin email update syncs linked User.email when unused
+    const syncedUpdates = [];
+    const adminDonorDoc = {
+      _id: 'donor_linked',
+      userId: 'u_linked',
+      email: 'old@example.com',
+      save: async function () { return this; }
+    };
+    Donor.findById = async () => adminDonorDoc;
+    User.findOne = async () => null;
+    User.findByIdAndUpdate = async (id, update) => {
+      syncedUpdates.push({ id, update });
+      return {};
+    };
+    const adminRes = createMockRes();
+    await updateDonorAdmin(
+      { params: { id: 'donor_linked' }, body: { email: 'NewDonor@example.com' } },
+      adminRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(adminRes.statusCode, 200);
+    assert.strictEqual(adminDonorDoc.email, 'newdonor@example.com');
+    assert.deepStrictEqual(syncedUpdates, [{ id: 'u_linked', update: { email: 'newdonor@example.com' } }]);
+  } finally {
+    Donor.findOne = orig.donorFindOne;
+    Donor.findById = orig.donorFindById;
+    Donor.create = orig.donorCreate;
+    User.findOne = orig.userFindOne;
+    User.findByIdAndUpdate = orig.userFindByIdAndUpdate;
   }
 });
 
