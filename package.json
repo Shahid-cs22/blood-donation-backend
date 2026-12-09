@@ -11,7 +11,8 @@
     "test": "node --test test/api.test.js",
     "test:e2e": "node test/e2e.test.js",
     "test:probe": "node test/probe.js",
-    "test:email": "node src/utils/testEmailCli.js"
+    "test:email": "node src/utils/testEmailCli.js",
+    "db:check": "node src/utils/checkDb.js"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",
