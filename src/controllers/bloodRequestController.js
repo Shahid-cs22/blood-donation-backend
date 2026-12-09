@@ -4,6 +4,7 @@ const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
 const { getCompatibleDonorGroups } = require('../services/matchingService');
 const { sendUrgentBloodAlert } = require('../services/emailService');
+const { buildCaseInsensitiveRegex } = require('../utils/regex');
 
 // Helper to generate unique Request ID: REQ-YYYY-XXXX
 const generateRequestId = () => {
@@ -54,8 +55,8 @@ exports.createRequest = async (req, res, next) => {
       isAvailable: true,
       status: 'active',
       $or: [
-        { district: { $regex: new RegExp(district.trim(), 'i') } },
-        { city: { $regex: new RegExp(city.trim(), 'i') } }
+        { district: { $regex: buildCaseInsensitiveRegex(district) } },
+        { city: { $regex: buildCaseInsensitiveRegex(city) } }
       ]
     }).limit(15);
 
@@ -159,19 +160,20 @@ exports.getAllRequests = async (req, res, next) => {
     }
 
     if (district) {
-      query.district = { $regex: new RegExp(district.trim(), 'i') };
+      query.district = { $regex: buildCaseInsensitiveRegex(district) };
     }
 
     if (city) {
-      query.city = { $regex: new RegExp(city.trim(), 'i') };
+      query.city = { $regex: buildCaseInsensitiveRegex(city) };
     }
 
     if (search) {
+      const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
-        { patientName: { $regex: new RegExp(search.trim(), 'i') } },
-        { hospitalName: { $regex: new RegExp(search.trim(), 'i') } },
-        { city: { $regex: new RegExp(search.trim(), 'i') } },
-        { requestId: { $regex: new RegExp(search.trim(), 'i') } }
+        { patientName: { $regex: searchRegex } },
+        { hospitalName: { $regex: searchRegex } },
+        { city: { $regex: searchRegex } },
+        { requestId: { $regex: searchRegex } }
       ];
     }
 
@@ -360,11 +362,18 @@ exports.updateRequestStatus = async (req, res, next) => {
     const isOwner = request.requesterId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
-    // Users can cancel/fulfill their own; Admin can approve, reject, fulfill
+    // Users can update their own progress/cancel; Admin can approve/reject
     if (!isOwner && !isAdmin) {
       return res.status(403).json({
         success: false,
         message: 'Forbidden. You do not have permission to update this request status.'
+      });
+    }
+
+    if (['Approved', 'Rejected'].includes(status) && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. Only administrators can approve or reject blood requests.'
       });
     }
 

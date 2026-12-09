@@ -3,6 +3,7 @@ const Donation = require('../models/Donation');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
 const { calculateAge, normalizeDonorGender } = require('../services/donorImportService');
+const { buildCaseInsensitiveRegex } = require('../utils/regex');
 
 // Helper to generate unique Donation ID: DON-YYYY-XXXX
 const generateDonationId = () => {
@@ -146,10 +147,11 @@ exports.getAllDonations = async (req, res, next) => {
     if (status && status !== 'All') query.status = status;
     if (bloodGroup && bloodGroup !== 'All') query.bloodGroup = bloodGroup;
     if (search) {
+      const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
-        { donorName: { $regex: new RegExp(search.trim(), 'i') } },
-        { hospitalName: { $regex: new RegExp(search.trim(), 'i') } },
-        { donationId: { $regex: new RegExp(search.trim(), 'i') } }
+        { donorName: { $regex: searchRegex } },
+        { hospitalName: { $regex: searchRegex } },
+        { donationId: { $regex: searchRegex } }
       ];
     }
 
@@ -303,6 +305,13 @@ exports.updateDonationStatus = async (req, res, next) => {
       return res.status(403).json({
         success: false,
         message: 'Forbidden. You do not have permission to update this donation status.'
+      });
+    }
+
+    if (status === 'Completed' && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. Only administrators can mark a donation Completed and issue certificates.'
       });
     }
 

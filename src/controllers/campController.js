@@ -2,6 +2,7 @@ const DonationCamp = require('../models/DonationCamp');
 const CampRegistration = require('../models/CampRegistration');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
+const { buildCaseInsensitiveRegex } = require('../utils/regex');
 
 /**
  * @desc    Get all donation camps
@@ -19,8 +20,8 @@ exports.getCamps = async (req, res, next) => {
       query.status = { $in: ['Upcoming', 'Active'] };
     }
 
-    if (city) query.city = { $regex: new RegExp(city.trim(), 'i') };
-    if (district) query.district = { $regex: new RegExp(district.trim(), 'i') };
+    if (city) query.city = { $regex: buildCaseInsensitiveRegex(city) };
+    if (district) query.district = { $regex: buildCaseInsensitiveRegex(district) };
 
     const pageNum = parseInt(page, 10) || 1;
     const limitNum = parseInt(limit, 10) || 12;
@@ -281,6 +282,7 @@ exports.deleteCamp = async (req, res, next) => {
     if (!camp) {
       return res.status(404).json({ success: false, message: 'Camp not found.' });
     }
+    await CampRegistration.deleteMany({ campId: req.params.id });
     res.status(200).json({
       success: true,
       message: 'Donation camp removed successfully.'

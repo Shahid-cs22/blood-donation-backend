@@ -117,7 +117,12 @@ async function runE2ETests() {
     const unavailableIncluded = await request('GET', '/api/donors?bloodGroup=A1%2B&isAvailable=');
     assert.strictEqual(unavailableIncluded.status, 200);
     assert.ok(unavailableIncluded.data.total >= 2, 'Should find both available & unavailable A1+ donors');
-    console.log('5. Public Donor Directory & A1+ Filtering: ✅ Passed');
+
+    const parenSearch = await request('GET', '/api/donors?search=Farhan(Godson)&isAvailable=');
+    assert.strictEqual(parenSearch.status, 200, 'Parentheses search must not throw 500');
+    const plusSearch = await request('GET', '/api/donors?search=A%2B&isAvailable=');
+    assert.strictEqual(plusSearch.status, 200, 'Plus search must not throw 500');
+    console.log('5. Public Donor Directory, A1+ & Safe Regex Filtering: ✅ Passed');
 
     // 4. User Signup -> OTP Verification -> Login
     const regRes = await request('POST', '/api/auth/register', {
@@ -230,6 +235,22 @@ async function runE2ETests() {
     );
     assert.strictEqual(donRes.status, 201, `Schedule donation failed: ${donRes.data?.message}`);
     createdDonationId = donRes.data.donation._id;
+
+    const selfApproveBlocked = await request(
+      'PATCH',
+      `/api/blood-requests/${createdRequestId}/status`,
+      { status: 'Approved' },
+      userToken
+    );
+    assert.strictEqual(selfApproveBlocked.status, 403, 'Non-admin owner must not self-approve blood request');
+
+    const selfCompleteBlocked = await request(
+      'PATCH',
+      `/api/donations/${createdDonationId}/status`,
+      { status: 'Completed' },
+      userToken
+    );
+    assert.strictEqual(selfCompleteBlocked.status, 403, 'Non-admin owner must not self-complete donation');
 
     const completeRes = await request(
       'PATCH',

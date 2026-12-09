@@ -6,6 +6,7 @@ const DonationCamp = require('../models/DonationCamp');
 const { sendTestEmail } = require('../services/emailService');
 const { importDonorsFromPayload } = require('../services/donorImportService');
 const { applyDonorUpdates } = require('./donorController');
+const { buildCaseInsensitiveRegex } = require('../utils/regex');
 
 /**
  * @desc    Get High-Level Admin Dashboard Statistics & Analytics
@@ -90,10 +91,11 @@ exports.getUsers = async (req, res, next) => {
     if (role && role !== 'All') query.role = role;
     if (isSuspended !== undefined && isSuspended !== '') query.isSuspended = isSuspended === 'true';
     if (search) {
+      const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
-        { name: { $regex: new RegExp(search.trim(), 'i') } },
-        { email: { $regex: new RegExp(search.trim(), 'i') } },
-        { mobileNumber: { $regex: new RegExp(search.trim(), 'i') } }
+        { name: { $regex: searchRegex } },
+        { email: { $regex: searchRegex } },
+        { mobileNumber: { $regex: searchRegex } }
       ];
     }
 
@@ -189,11 +191,12 @@ exports.getDonorsAdmin = async (req, res, next) => {
     if (bloodGroup && bloodGroup !== 'All') query.bloodGroup = bloodGroup;
     if (status && status !== 'All') query.status = status;
     if (search) {
+      const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
-        { name: { $regex: new RegExp(search.trim(), 'i') } },
-        { city: { $regex: new RegExp(search.trim(), 'i') } },
-        { district: { $regex: new RegExp(search.trim(), 'i') } },
-        { email: { $regex: new RegExp(search.trim(), 'i') } }
+        { name: { $regex: searchRegex } },
+        { city: { $regex: searchRegex } },
+        { district: { $regex: searchRegex } },
+        { email: { $regex: searchRegex } }
       ];
     }
 

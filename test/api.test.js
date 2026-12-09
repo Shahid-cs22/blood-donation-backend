@@ -11,7 +11,12 @@ const {
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
 const Donor = require('../src/models/Donor');
+const Donation = require('../src/models/Donation');
+const BloodRequest = require('../src/models/BloodRequest');
+const DonationCamp = require('../src/models/DonationCamp');
+const CampRegistration = require('../src/models/CampRegistration');
 const OTP = require('../src/models/OTP');
+const { escapeRegex, buildCaseInsensitiveRegex } = require('../src/utils/regex');
 const {
   generate6DigitOtp,
   OTP_EXPIRY_MS,
@@ -23,6 +28,9 @@ const {
 } = require('../src/controllers/authController');
 const { createDonor } = require('../src/controllers/donorController');
 const { updateDonorAdmin } = require('../src/controllers/adminController');
+const { updateDonationStatus } = require('../src/controllers/donationController');
+const { updateRequestStatus } = require('../src/controllers/bloodRequestController');
+const { deleteCamp } = require('../src/controllers/campController');
 const {
   calculateAge,
   normalizeEmail,
@@ -691,6 +699,84 @@ test('Donor registration & Admin email sync validation rules', async () => {
     Donor.create = orig.donorCreate;
     User.findOne = orig.userFindOne;
     User.findByIdAndUpdate = orig.userFindByIdAndUpdate;
+  }
+});
+
+test('Safe regex escaping & controller role/cleanup guards', async () => {
+  assert.strictEqual(escapeRegex('Farhan(Godson)'), 'Farhan\\(Godson\\)');
+  assert.strictEqual(escapeRegex('A+'), 'A\\+');
+  assert.ok(buildCaseInsensitiveRegex('Farhan(Godson)').test('Muhammad Farhan(Godson)'));
+  assert.ok(buildCaseInsensitiveRegex('a+').test('Group A+'));
+
+  const createMockRes = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (payload) => {
+      res.body = payload;
+      return res;
+    };
+    return res;
+  };
+
+  const orig = {
+    donationFindById: Donation.findById,
+    requestFindById: BloodRequest.findById,
+    campFindByIdAndDelete: DonationCamp.findByIdAndDelete,
+    campRegDeleteMany: CampRegistration.deleteMany
+  };
+
+  try {
+    // 1. Non-admin owner cannot self-complete a donation
+    Donation.findById = async () => ({
+      _id: 'don_1',
+      userId: { toString: () => 'user_1' },
+      status: 'Scheduled'
+    });
+    const selfCompleteRes = createMockRes();
+    await updateDonationStatus(
+      { params: { id: 'don_1' }, body: { status: 'Completed' }, user: { _id: 'user_1', role: 'user' } },
+      selfCompleteRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(selfCompleteRes.statusCode, 403);
+
+    // 2. Non-admin owner cannot self-approve or reject a blood request
+    BloodRequest.findById = async () => ({
+      _id: 'req_1',
+      requesterId: { toString: () => 'user_1' },
+      status: 'Pending'
+    });
+    const selfApproveRes = createMockRes();
+    await updateRequestStatus(
+      { params: { id: 'req_1' }, body: { status: 'Approved' }, user: { _id: 'user_1', role: 'user' } },
+      selfApproveRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(selfApproveRes.statusCode, 403);
+
+    // 3. Deleting a camp cleans up its registrations
+    const cleanedQueries = [];
+    DonationCamp.findByIdAndDelete = async () => ({ _id: 'camp_1' });
+    CampRegistration.deleteMany = async (query) => {
+      cleanedQueries.push(query);
+      return { deletedCount: 2 };
+    };
+    const deleteCampRes = createMockRes();
+    await deleteCamp(
+      { params: { id: 'camp_1' } },
+      deleteCampRes,
+      (err) => { throw err; }
+    );
+    assert.strictEqual(deleteCampRes.statusCode, 200);
+    assert.deepStrictEqual(cleanedQueries, [{ campId: 'camp_1' }]);
+  } finally {
+    Donation.findById = orig.donationFindById;
+    BloodRequest.findById = orig.requestFindById;
+    DonationCamp.findByIdAndDelete = orig.campFindByIdAndDelete;
+    CampRegistration.deleteMany = orig.campRegDeleteMany;
   }
 });
 

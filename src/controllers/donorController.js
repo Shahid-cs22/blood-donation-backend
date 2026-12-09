@@ -7,6 +7,7 @@ const {
   normalizeDonorGender,
   normalizeEmail
 } = require('../services/donorImportService');
+const { buildCaseInsensitiveRegex } = require('../utils/regex');
 
 // Shared helper to validate and apply donor profile edits
 const applyDonorUpdates = (donor, body, { allowAdminFields = false } = {}) => {
@@ -236,15 +237,15 @@ exports.getDonors = async (req, res, next) => {
     }
 
     if (district) {
-      query.district = { $regex: new RegExp(district.trim(), 'i') };
+      query.district = { $regex: buildCaseInsensitiveRegex(district) };
     }
 
     if (city) {
-      query.city = { $regex: new RegExp(city.trim(), 'i') };
+      query.city = { $regex: buildCaseInsensitiveRegex(city) };
     }
 
     if (state) {
-      query.state = { $regex: new RegExp(state.trim(), 'i') };
+      query.state = { $regex: buildCaseInsensitiveRegex(state) };
     }
 
     if (isAvailable !== undefined && isAvailable !== '') {
@@ -252,11 +253,12 @@ exports.getDonors = async (req, res, next) => {
     }
 
     if (search) {
+      const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
-        { city: { $regex: new RegExp(search.trim(), 'i') } },
-        { district: { $regex: new RegExp(search.trim(), 'i') } },
-        { area: { $regex: new RegExp(search.trim(), 'i') } },
-        { name: { $regex: new RegExp(search.trim(), 'i') } }
+        { city: { $regex: searchRegex } },
+        { district: { $regex: searchRegex } },
+        { area: { $regex: searchRegex } },
+        { name: { $regex: searchRegex } }
       ];
     }
 
