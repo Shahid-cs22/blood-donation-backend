@@ -10,6 +10,9 @@ const mongoose = require('mongoose');
 // Load environment variables
 dotenv.config();
 
+const { assertRequiredSecrets } = require('./src/config/security');
+assertRequiredSecrets();
+
 const connectDB = require('./src/config/db');
 const errorHandler = require('./src/middleware/errorHandler');
 const {
@@ -17,6 +20,7 @@ const {
   isAnyEmailConfigured,
   getConfiguredTransports
 } = require('./src/services/emailService');
+const { isOriginAllowed } = require('./src/config/cors');
 
 // Route files
 const authRoutes = require('./src/routes/authRoutes');
@@ -44,34 +48,10 @@ app.set('trust proxy', 1);
 app.use(helmet());
 
 // CORS configuration
-const configuredClientUrls = (process.env.CLIENT_URL || '')
-  .split(',')
-  .map(url => url.trim())
-  .filter(Boolean);
-
-const allowedOrigins = [
-  'http://localhost:5173',
-  'http://localhost:3000',
-  'http://127.0.0.1:5173',
-  'https://blood-donation-backend-yfb7.onrender.com',
-  ...configuredClientUrls
-];
-
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. mobile apps, curl, Postman)
-      if (
-        !origin ||
-        allowedOrigins.includes(origin) ||
-        origin.endsWith('.vercel.app') ||
-        origin.endsWith('.onrender.com') ||
-        origin.endsWith('.netlify.app')
-      ) {
-        callback(null, true);
-      } else {
-        callback(null, true);
-      }
+      callback(null, isOriginAllowed(origin));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -94,7 +74,9 @@ if (process.env.NODE_ENV === 'development') {
 // Rate Limiting for Auth routes
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // Limit each IP to 100 requests per 15 minutes
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
   message: {
     success: false,
     message: 'Too many authentication attempts from this IP. Please try again after 15 minutes.'

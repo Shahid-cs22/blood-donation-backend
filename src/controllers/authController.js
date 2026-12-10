@@ -4,10 +4,11 @@ const User = require('../models/User');
 const Donor = require('../models/Donor');
 const OTP = require('../models/OTP');
 const { sendOtpEmail } = require('../services/emailService');
+const { getJwtSecret } = require('../config/security');
 
 // Generate JWT Helper
 const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET || 'super_secret_blood_donation_jwt_key_2026_!@#', {
+  return jwt.sign({ id }, getJwtSecret(), {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d'
   });
 };
@@ -26,6 +27,8 @@ const getAuthCookieOptions = ({ includeMaxAge = true } = {}) => {
 };
 
 const OTP_EXPIRY_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const VALID_OTP_PURPOSES = ['VERIFY_EMAIL', 'LOGIN_2FA', 'RESET_PASSWORD'];
 
 const normalizeEmailValue = (email) => String(email || '').toLowerCase().trim();
@@ -73,13 +76,35 @@ const generate6DigitOtp = () => {
   return crypto.randomInt(100000, 1000000).toString();
 };
 
-const findValidOtp = (email, otp, purpose) => {
-  return OTP.findOne({
-    email: normalizeEmailValue(email),
-    otp: String(otp || '').trim(),
+const hashOtp = (email, purpose, otp) => crypto
+  .createHmac('sha256', getJwtSecret())
+  .update(`${normalizeEmailValue(email)}:${purpose}:${String(otp || '').trim()}`)
+  .digest('hex');
+
+const findValidOtp = async (email, otp, purpose) => {
+  const normalizedEmail = normalizeEmailValue(email);
+  const now = new Date();
+  const otpRecord = await OTP.findOne({
+    email: normalizedEmail,
     purpose,
-    createdAt: { $gte: new Date(Date.now() - OTP_EXPIRY_MS) }
+    attempts: { $lt: OTP_MAX_ATTEMPTS },
+    createdAt: { $gte: new Date(now.getTime() - OTP_EXPIRY_MS) }
   });
+  if (!otpRecord) return null;
+
+  const candidateHash = Buffer.from(hashOtp(normalizedEmail, purpose, otp));
+  const storedHash = Buffer.from(String(otpRecord.otp || ''));
+  const matches = candidateHash.length === storedHash.length && crypto.timingSafeEqual(candidateHash, storedHash);
+  if (!matches) {
+    await OTP.updateOne(
+      { _id: otpRecord._id, attempts: { $lt: OTP_MAX_ATTEMPTS } },
+      { $inc: { attempts: 1 } }
+    );
+    return null;
+  }
+
+  const consumed = await OTP.deleteOne({ _id: otpRecord._id, attempts: { $lt: OTP_MAX_ATTEMPTS } });
+  return consumed.deletedCount === 1 ? otpRecord : null;
 };
 
 const isDevelopmentOtpResponseEnabled = () =>
@@ -95,13 +120,19 @@ const getDevelopmentOtp = (otpCode, isDelivered) =>
 
 // Issue a fresh OTP in MongoDB and dispatch through the email API.
 const issueAndSendOtp = async (email, purpose = 'VERIFY_EMAIL') => {
-  const normalizedEmail = email.toLowerCase().trim();
+  const normalizedEmail = normalizeEmailValue(email);
+  const existing = await OTP.findOne({ email: normalizedEmail, purpose });
+  if (existing?.sentAt && Date.now() - new Date(existing.sentAt).getTime() < OTP_RESEND_COOLDOWN_MS) {
+    const error = new Error('Please wait before requesting another verification code.');
+    error.statusCode = 429;
+    throw error;
+  }
   const otpCode = generate6DigitOtp();
 
   await OTP.deleteMany({ email: normalizedEmail, purpose });
   await OTP.create({
     email: normalizedEmail,
-    otp: otpCode,
+    otp: hashOtp(normalizedEmail, purpose, otpCode),
     purpose
   });
 
@@ -252,9 +283,6 @@ exports.verifyEmail = async (req, res, next) => {
       { isEmailVerified: true },
       { new: true }
     );
-
-    // Cleanup OTP
-    await OTP.deleteMany({ email: normalizedEmail, purpose: 'VERIFY_EMAIL' });
 
     // Generate JWT
     const token = generateToken(user._id);
@@ -517,8 +545,6 @@ exports.resetPassword = async (req, res, next) => {
     }
     await user.save();
 
-    await OTP.deleteMany({ email: normalizedEmail, purpose: 'RESET_PASSWORD' });
-
     res.status(200).json({
       success: true,
       message: 'Password has been reset successfully! You can now log in with your new password.'
@@ -565,4 +591,9 @@ exports.generate6DigitOtp = generate6DigitOtp;
 exports.getAuthCookieOptions = getAuthCookieOptions;
 exports.OTP_EXPIRY_MS = OTP_EXPIRY_MS;
 exports.VALID_OTP_PURPOSES = VALID_OTP_PURPOSES;
+exports.hashOtp = hashOtp;
+exports.findValidOtp = findValidOtp;
+exports.OTP_MAX_ATTEMPTS = OTP_MAX_ATTEMPTS;
+exports.OTP_RESEND_COOLDOWN_MS = OTP_RESEND_COOLDOWN_MS;
+exports.issueAndSendOtp = issueAndSendOtp;
 

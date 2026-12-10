@@ -10,30 +10,47 @@ const getWebhookSecret = () => (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
 const getFromAddress = () => (process.env.EMAIL_FROM || '').trim();
 
 const getSmtpConfig = () => {
-  const port = Number(process.env.EMAIL_PORT) || 587;
+  const rawPort = process.env.EMAIL_PORT;
+  const port = rawPort === undefined || String(rawPort).trim() === '' ? 587 : Number(rawPort);
   const rawSecure = process.env.EMAIL_SECURE;
-  const secure =
-    rawSecure !== undefined && String(rawSecure).trim() !== ''
-      ? String(rawSecure).trim().toLowerCase() === 'true'
-      : port === 465;
+  const requestedSecure = rawSecure === undefined || String(rawSecure).trim() === ''
+    ? null
+    : String(rawSecure).trim().toLowerCase();
+  const secure = port === 465;
+  const validPort = Number.isInteger(port) && port > 0 && port <= 65535;
+  const validSecure = requestedSecure === null || ['true', 'false'].includes(requestedSecure);
+  const secureMatchesPort = requestedSecure === null || (requestedSecure === 'true') === secure;
 
   return {
     host: (process.env.EMAIL_HOST || '').trim(),
     port,
     secure,
+    requireTLS: !secure,
+    configError: !validPort
+      ? 'EMAIL_PORT must be a valid TCP port.'
+      : !validSecure
+        ? 'EMAIL_SECURE must be true or false.'
+        : !secureMatchesPort
+          ? 'Use implicit TLS on port 465 and STARTTLS on other SMTP ports.'
+          : null,
     user: (process.env.EMAIL_USER || '').trim(),
-    pass: (process.env.EMAIL_PASS || '').replace(/\s+/g, '')
+    pass: (process.env.EMAIL_HOST || '').trim().toLowerCase() === 'smtp.gmail.com'
+      ? (process.env.EMAIL_PASS || '').replace(/\s+/g, '')
+      : (process.env.EMAIL_PASS || '').trim()
   };
 };
 
 const createSmtpTransporter = (transportOverride = null) => {
   if (transportOverride) return transportOverride;
   const cfg = getSmtpConfig();
+  if (cfg.configError) throw new Error(cfg.configError);
   return nodemailer.createTransport({
     host: cfg.host,
     port: cfg.port,
     secure: cfg.secure,
     auth: { user: cfg.user, pass: cfg.pass },
+    requireTLS: cfg.requireTLS,
+    tls: { minVersion: 'TLSv1.2' },
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 15000
@@ -69,11 +86,11 @@ const getBrevoSender = () => {
 
 const isEmailApiConfigured = () => Boolean(getResendApiKey() && getFromAddress());
 const isBrevoConfigured = () => Boolean(getBrevoApiKey() && getBrevoSender());
-const isWebhookConfigured = () => Boolean(getWebhookUrl());
+const isWebhookConfigured = () => Boolean(getWebhookUrl() && getWebhookSecret());
 
 const isSmtpConfigured = () => {
   const cfg = getSmtpConfig();
-  return Boolean(cfg.host && cfg.user && cfg.pass);
+  return Boolean(!cfg.configError && cfg.host && cfg.user && cfg.pass);
 };
 
 const getConfiguredTransports = () => {
@@ -97,13 +114,25 @@ const getSmtpFromAddress = () => {
 const isDevelopmentEmailFallbackEnabled = () =>
   process.env.NODE_ENV === 'development' && process.env.ALLOW_DEV_EMAIL_FALLBACK === 'true';
 
+const sanitizeEmailError = (error) => {
+  let message = String(error?.message || error || 'Email delivery failed.');
+  const smtp = getSmtpConfig();
+  const secrets = [
+    getResendApiKey(), getBrevoApiKey(), getWebhookSecret(), getWebhookUrl(),
+    smtp.user, smtp.pass, process.env.EMAIL_USER, process.env.EMAIL_PASS
+  ]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of secrets) message = message.split(secret).join('[redacted]');
+  return message;
+};
+
 const getEmailConfigurationError = () => {
   if (isAnyEmailConfigured()) return null;
 
-  const missing = [];
-  if (!getResendApiKey()) missing.push('RESEND_API_KEY');
-  if (!getFromAddress()) missing.push('EMAIL_FROM');
-  return `Email delivery is not configured. Set BREVO_API_KEY + EMAIL_FROM, EMAIL_WEBHOOK_URL, or ${missing.join(' and ')} (or configure EMAIL_HOST, EMAIL_USER, and EMAIL_PASS for SMTP fallback).`;
+  const smtpConfig = getSmtpConfig();
+  const smtpNote = smtpConfig.configError ? ` SMTP configuration error: ${smtpConfig.configError}` : '';
+  return `Email delivery is not configured. Set BREVO_API_KEY + EMAIL_FROM, EMAIL_WEBHOOK_URL + EMAIL_WEBHOOK_SECRET, or RESEND_API_KEY + EMAIL_FROM (or configure valid EMAIL_HOST, EMAIL_PORT, EMAIL_USER, and EMAIL_PASS for SMTP fallback).${smtpNote}`;
 };
 
 /** Report active email transport configuration without sending a message. */
@@ -140,13 +169,13 @@ const sendViaResend = async ({ to, subject, html }) => {
 
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const message = result.message || result.error || `Email API request failed (${response.status}).`;
+      const message = sanitizeEmailError(result.message || result.error || `Email API request failed (${response.status}).`);
       return { success: false, delivered: false, error: message };
     }
 
     return { success: true, delivered: true, messageId: result.id || null };
   } catch (err) {
-    return { success: false, delivered: false, error: err.message || 'Email API request failed.' };
+    return { success: false, delivered: false, error: sanitizeEmailError(err) };
   }
 };
 
@@ -176,13 +205,13 @@ const sendViaBrevo = async ({ to, subject, html }) => {
 
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const message = result.message || result.error || `Brevo API request failed (${response.status}).`;
+      const message = sanitizeEmailError(result.message || result.error || `Brevo API request failed (${response.status}).`);
       return { success: false, delivered: false, error: message };
     }
 
     return { success: true, delivered: true, messageId: result.messageId || null };
   } catch (err) {
-    return { success: false, delivered: false, error: err.message || 'Brevo API request failed.' };
+    return { success: false, delivered: false, error: sanitizeEmailError(err) };
   }
 };
 
@@ -215,13 +244,13 @@ const sendViaWebhook = async ({ to, subject, html }) => {
 
     if (!response.ok || result.ok === false || result.success === false) {
       const message =
-        result.error || result.message || `Email webhook request failed (${response.status}).`;
+        sanitizeEmailError(result.error || result.message || `Email webhook request failed (${response.status}).`);
       return { success: false, delivered: false, error: message };
     }
 
     return { success: true, delivered: true, messageId: result.messageId || 'apps-script-webhook' };
   } catch (err) {
-    return { success: false, delivered: false, error: err.message || 'Email webhook request failed.' };
+    return { success: false, delivered: false, error: sanitizeEmailError(err) };
   }
 };
 
@@ -230,7 +259,7 @@ const verifySmtpHandshake = async (transportOverride = null) => {
   if (!isSmtpConfigured()) {
     return {
       ok: false,
-      error: 'SMTP credentials (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured.'
+      error: getSmtpConfig().configError || 'SMTP settings (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured or valid.'
     };
   }
 
@@ -245,7 +274,7 @@ const verifySmtpHandshake = async (transportOverride = null) => {
       host: cfg.host,
       port: cfg.port,
       secure: cfg.secure,
-      error: err.message || 'SMTP handshake failed.'
+      error: sanitizeEmailError(err)
     };
   }
 };
@@ -264,7 +293,7 @@ const sendViaSmtp = async ({ to, subject, html }, transportOverride = null) => {
 
     return { success: true, delivered: true, messageId: info?.messageId || null };
   } catch (err) {
-    return { success: false, delivered: false, error: err.message || 'SMTP delivery failed.' };
+    return { success: false, delivered: false, error: sanitizeEmailError(err) };
   }
 };
 
@@ -273,6 +302,7 @@ const sendViaSmtp = async ({ to, subject, html }, transportOverride = null) => {
  * and fall back to Nodemailer SMTP when configured.
  */
 const sendEmail = async ({ to, subject, html }, options = {}) => {
+  subject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
   const pipeline = [];
   if (isEmailApiConfigured()) {
     pipeline.push({ label: 'Resend', send: () => sendViaResend({ to, subject, html }) });
@@ -332,7 +362,7 @@ const getHtmlTemplate = ({ title, preheader, bodyHtml, ctaText, ctaUrl }) => {
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${escapeHtml(title)}</title>
     <style>
       body { margin: 0; padding: 0; background-color: #FFE8E8; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #2D3748; }
       .container { max-width: 580px; margin: 30px auto; background-color: #FFFFFF; border-radius: 20px; overflow: hidden; box-shadow: 0 10px 25px rgba(187, 43, 41, 0.08); border: 1px solid #FFE8E8; }
@@ -353,9 +383,9 @@ const getHtmlTemplate = ({ title, preheader, bodyHtml, ctaText, ctaUrl }) => {
         <p>Saving Lives, Spreading Smiles</p>
       </div>
       <div class="content">
-        <h2>${title}</h2>
+        <h2>${escapeHtml(title)}</h2>
         ${bodyHtml}
-        ${ctaUrl && ctaText ? `<div style="text-align: center;"><a href="${ctaUrl}" class="btn">${ctaText}</a></div>` : ''}
+        ${ctaUrl && ctaText ? `<div style="text-align: center;"><a href="${escapeHtml(ctaUrl)}" class="btn">${escapeHtml(ctaText)}</a></div>` : ''}
       </div>
       <div class="footer">
         <p>You received this email because you are registered with Blood Hero Organization.</p>
@@ -382,7 +412,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
     <p>Hello,</p>
     <p>Please use the following 6-digit verification code to complete your action on <strong>Blood Hero</strong>:</p>
     <div class="otp-box">
-      <div class="otp-code">${otp}</div>
+      <div class="otp-code">${escapeHtml(otp)}</div>
       <div style="font-size: 13px; color: #530404; margin-top: 6px;">Valid for 10 minutes</div>
     </div>
     <p style="font-size: 13px; color: #718096;">If you did not request this verification code, please ignore this email or contact our support team.</p>
@@ -392,7 +422,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
 
   const result = await sendEmail({
     to: email,
-    subject: `[Blood Hero] ${title}: ${otp}`,
+    subject: `[Blood Hero] ${title}`,
     html
   });
 
@@ -407,7 +437,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
     console.log('✉️  [DEV EMAIL DISPATCH]');
     console.log(`   To: ${email}`);
     console.log(`   Purpose: ${purpose}`);
-    console.log(`   👉 OTP CODE: >>> ${otp} <<<`);
+    console.log('   OTP code is available only in the local development verification screen.');
     console.log('   Expires in 10 minutes');
     console.log('======================================================\n');
     return { ...result, success: true, devMode: true };
@@ -420,16 +450,17 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
  * Send Urgent Blood Request Alert to Matching Donors
  */
 const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
+  const safe = Object.fromEntries(Object.entries(requestDetails).map(([key, value]) => [key, escapeHtml(value)]));
   const title = `🚨 URGENT: Blood Needed for Patient (${requestDetails.bloodGroup})`;
   const bodyHtml = `
-    <p>Dear <strong>${donorName}</strong>,</p>
-    <p>An urgent blood request matching your blood group (<strong>${requestDetails.bloodGroup}</strong>) has been posted near you:</p>
+    <p>Dear <strong>${escapeHtml(donorName)}</strong>,</p>
+    <p>An urgent blood request matching your blood group (<strong>${safe.bloodGroup}</strong>) has been posted near you:</p>
     <ul>
-      <li><strong>Patient:</strong> ${requestDetails.patientName}</li>
-      <li><strong>Blood Group:</strong> ${requestDetails.bloodGroup} (${requestDetails.unitsRequired} Unit(s))</li>
-      <li><strong>Hospital:</strong> ${requestDetails.hospitalName}, ${requestDetails.city}</li>
-      <li><strong>Priority:</strong> <span style="color: #BB2B29; font-weight: bold;">${requestDetails.priority}</span></li>
-      <li><strong>Required By:</strong> ${new Date(requestDetails.requiredDate).toLocaleDateString()}</li>
+      <li><strong>Patient:</strong> ${safe.patientName}</li>
+      <li><strong>Blood Group:</strong> ${safe.bloodGroup} (${safe.unitsRequired} Unit(s))</li>
+      <li><strong>Hospital:</strong> ${safe.hospitalName}, ${safe.city}</li>
+      <li><strong>Priority:</strong> <span style="color: #BB2B29; font-weight: bold;">${safe.priority}</span></li>
+      <li><strong>Required By:</strong> ${escapeHtml(new Date(requestDetails.requiredDate).toLocaleDateString())}</li>
     </ul>
     <p>If you are able and eligible to donate, you could save a life today!</p>
   `;
@@ -460,18 +491,26 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
  * Send Contact Inquiry notification to Organization Admin
  */
 const sendContactInquiryEmail = async ({ name, email, phone, subject, message }) => {
-  const title = `📩 New Inquiry: ${subject || 'General Inquiry'}`;
+  const plainSubject = String(subject || 'General Inquiry');
+  const safe = {
+    name: escapeHtml(name),
+    email: escapeHtml(email),
+    phone: escapeHtml(phone || 'Not provided'),
+    subject: escapeHtml(plainSubject),
+    message: escapeHtml(message).replace(/\n/g, '<br>')
+  };
+  const title = `📩 New Inquiry: ${plainSubject}`;
   const bodyHtml = `
     <p>A visitor has submitted a message via the Blood Hero contact form:</p>
     <ul>
-      <li><strong>Name:</strong> ${name}</li>
-      <li><strong>Email:</strong> ${email}</li>
-      <li><strong>Phone:</strong> ${phone || 'Not provided'}</li>
-      <li><strong>Subject:</strong> ${subject || 'General Inquiry'}</li>
+      <li><strong>Name:</strong> ${safe.name}</li>
+      <li><strong>Email:</strong> ${safe.email}</li>
+      <li><strong>Phone:</strong> ${safe.phone}</li>
+      <li><strong>Subject:</strong> ${safe.subject}</li>
     </ul>
     <p><strong>Message:</strong></p>
     <div style="background: #FFE8E8; padding: 15px; border-radius: 10px; border-left: 4px solid #BB2B29;">
-      ${message.replace(/\n/g, '<br>')}
+      ${safe.message}
     </div>
   `;
 
@@ -480,7 +519,7 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
   const recipient = process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com';
   const result = await sendEmail({
     to: recipient,
-    subject: `[Blood Hero Contact] ${subject || 'New Visitor Message'} from ${name}`,
+    subject: `[Blood Hero Contact] ${plainSubject} from ${name}`,
     html
   });
   if (result.delivered) return result;
@@ -497,11 +536,12 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
  * Escape basic HTML characters for safe email rendering
  */
 const escapeHtml = (value) =>
-  String(value || '')
+  String(value == null ? '' : value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 /**
  * Send Donor Contact Request email to Donor or Admin Coordinator
@@ -526,8 +566,8 @@ const sendDonorContactRequestEmail = async ({
 
   const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',')[0].trim() : 'http://localhost:5173';
   const title = isDirectoryDonor
-    ? `Directory Donor Contact Request (${escapeHtml(bloodGroupRequired)})`
-    : `Blood Contact Request (${escapeHtml(bloodGroupRequired)})`;
+    ? `Directory Donor Contact Request (${bloodGroupRequired})`
+    : `Blood Contact Request (${bloodGroupRequired})`;
 
   const intro = isDirectoryDonor
     ? `<p>Hello <strong>${escapeHtml(recipientName || 'Admin Coordinator')}</strong>,</p>
@@ -621,6 +661,8 @@ module.exports = {
   verifyEmailConfiguration,
   verifySmtpHandshake,
   getSmtpConfig,
+  createSmtpTransporter,
+  sanitizeEmailError,
   getConfiguredTransports,
   isEmailApiConfigured,
   isBrevoConfigured,

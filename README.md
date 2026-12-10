@@ -123,14 +123,21 @@ Supported delivery options (in priority order):
      ```
    - Set `EMAIL_WEBHOOK_URL` and `EMAIL_WEBHOOK_SECRET` in Render Environment.
 3. **Resend HTTPS API**: Set `RESEND_API_KEY` + a verified custom-domain `EMAIL_FROM`.
-4. **Nodemailer SMTP Fallback (Local dev)**: Set `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_SECURE`, `EMAIL_USER`, and `EMAIL_PASS` in local `backend/.env`.
+4. **Nodemailer SMTP Fallback (Local dev)**: Set `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, and `EMAIL_PASS` in local `backend/.env`. Port `465` uses implicit TLS; port `587` (and other non-465 ports) requires STARTTLS. `EMAIL_SECURE` may be omitted or must match this setting. Gmail app-password spaces are removed automatically; other SMTP passwords are preserved.
+
+### Authentication and OTP Security
+
+- Set `JWT_SECRET` to a unique random value of at least 32 characters before starting the backend. The server refuses to start without it. Changing this value invalidates existing sessions and outstanding email codes.
+- OTPs remain six digits and expire after 10 minutes. Only a keyed digest is stored, each code allows up to five verification attempts, and a new code can be requested once per minute. Public auth endpoints also have route-specific rate limits.
+- Resend the code after deploying the OTP storage change because existing plaintext OTP records cannot be verified by the new digest flow.
+- Add each deployed frontend origin to the comma-separated `CLIENT_URL`; production CORS no longer accepts arbitrary Vercel, Netlify, or Render subdomains.
 
 ### Development Fallback
 Without valid email API settings, local development can fall back to the backend terminal. Set `ALLOW_DEV_EMAIL_FALLBACK=true` only in your local `.env` to enable that behavior and show the OTP in the local verification screen. Do not set this on Render. The guard requires both this explicit flag and `NODE_ENV=development`, so a misconfigured Render `NODE_ENV` alone cannot expose or log OTPs. Configure the API key and sender before relying on email verification.
 ```
 ✉️  [DEV EMAIL DISPATCH]
    To: user@example.com
-   👉 OTP CODE: >>> 123456 <<<
+   OTP code is omitted from logs and shown only in the local development verification screen.
 ```
 
 ---
@@ -164,7 +171,7 @@ Without valid email API settings, local development can fall back to the backend
    PORT=5000
    NODE_ENV=development
    MONGODB_URI=mongodb+srv://<username>:<password>@cluster.mongodb.net/blood_donation?retryWrites=true&w=majority
-   JWT_SECRET=your_jwt_secret_key_here
+   JWT_SECRET=<random value of at least 32 characters>
    JWT_EXPIRES_IN=7d
    CLIENT_URL=http://localhost:5173
    RESEND_API_KEY=re_your_resend_api_key

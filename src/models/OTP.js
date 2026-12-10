@@ -12,6 +12,16 @@ const otpSchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    attempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 5
+    },
+    sentAt: {
+      type: Date,
+      default: Date.now
+    },
     purpose: {
       type: String,
       enum: ['VERIFY_EMAIL', 'LOGIN_2FA', 'RESET_PASSWORD'],

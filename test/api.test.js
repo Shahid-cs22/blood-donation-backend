@@ -7,9 +7,12 @@ const {
   isWebhookConfigured,
   isSmtpConfigured,
   getSmtpConfig,
+  createSmtpTransporter,
   verifySmtpHandshake,
   verifyEmailConfiguration,
-  sendEmail
+  sendEmail,
+  sendOtpEmail,
+  sendContactInquiryEmail
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
 const Donor = require('../src/models/Donor');
@@ -21,6 +24,11 @@ const OTP = require('../src/models/OTP');
 const { escapeRegex, buildCaseInsensitiveRegex } = require('../src/utils/regex');
 const {
   generate6DigitOtp,
+  hashOtp,
+  findValidOtp,
+  OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_MS,
+  issueAndSendOtp,
   getAuthCookieOptions,
   OTP_EXPIRY_MS,
   register,
@@ -29,6 +37,8 @@ const {
   forgotPassword,
   resetPassword
 } = require('../src/controllers/authController');
+const { getJwtSecret, assertRequiredSecrets } = require('../src/config/security');
+const { getAllowedOrigins, isOriginAllowed } = require('../src/config/cors');
 const { createDonor } = require('../src/controllers/donorController');
 const { updateDonorAdmin } = require('../src/controllers/adminController');
 const { updateDonationStatus } = require('../src/controllers/donationController');
@@ -504,6 +514,7 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     donorFindOne: Donor.findOne,
     otpFindOne: OTP.findOne,
     otpDeleteMany: OTP.deleteMany,
+    otpDeleteOne: OTP.deleteOne,
     otpCreate: OTP.create,
     fetch: global.fetch
   };
@@ -514,7 +525,8 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     EMAIL_FROM: process.env.EMAIL_FROM,
     EMAIL_HOST: process.env.EMAIL_HOST,
     EMAIL_USER: process.env.EMAIL_USER,
-    EMAIL_PASS: process.env.EMAIL_PASS
+    EMAIL_PASS: process.env.EMAIL_PASS,
+    JWT_SECRET: process.env.JWT_SECRET
   };
 
   try {
@@ -525,6 +537,7 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     delete process.env.EMAIL_PASS;
     process.env.BREVO_API_KEY = 'xkeysib-donor-test';
     process.env.EMAIL_FROM = '"Blood Hero" <sender@example.com>';
+    process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
 
     const sentRecipients = [];
     global.fetch = async (_url, options) => {
@@ -534,6 +547,7 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     };
 
     const createdOtps = [];
+    let storedOtp = null;
     let linkedSaved = false;
     User.findOne = async () => null;
     Donor.findOne = async ({ email }) => {
@@ -553,8 +567,11 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     OTP.deleteMany = async () => ({ deletedCount: 0 });
     OTP.create = async (doc) => {
       createdOtps.push(doc);
+      storedOtp = { _id: `otp_${createdOtps.length}`, ...doc, attempts: 0, sentAt: new Date() };
       return doc;
     };
+    OTP.findOne = async () => storedOtp;
+    OTP.deleteOne = async () => { storedOtp = null; return { deletedCount: 1 }; };
 
     const forgotRes = createMockRes();
     await forgotPassword(
@@ -568,6 +585,8 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     assert.strictEqual(createdOtps.length, 1);
     assert.strictEqual(createdOtps[0].email, 'donor-only@example.com');
     assert.strictEqual(createdOtps[0].purpose, 'RESET_PASSWORD');
+    assert.match(createdOtps[0].otp, /^[a-f0-9]{64}$/);
+    assert.notStrictEqual(createdOtps[0].otp, '123456');
     assert.deepStrictEqual(sentRecipients, ['donor-only@example.com']);
 
     // Verify resetPassword sets isEmailVerified = true for previously unverified users
@@ -581,7 +600,13 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
       save: async () => { userSaved = true; }
     };
     User.findOne = async () => unverifiedUser;
-    OTP.findOne = async () => ({ email: 'unverified@example.com', otp: '123456', purpose: 'RESET_PASSWORD' });
+    storedOtp = {
+      _id: 'otp_reset',
+      email: 'unverified@example.com',
+      otp: hashOtp('unverified@example.com', 'RESET_PASSWORD', '123456'),
+      purpose: 'RESET_PASSWORD',
+      attempts: 0
+    };
 
     const resetRes = createMockRes();
     await resetPassword(
@@ -600,6 +625,7 @@ test('Auth forgotPassword & resetPassword - resolves Donor email and auto-verifi
     Donor.findOne = orig.donorFindOne;
     OTP.findOne = orig.otpFindOne;
     OTP.deleteMany = orig.otpDeleteMany;
+    OTP.deleteOne = orig.otpDeleteOne;
     OTP.create = orig.otpCreate;
     global.fetch = orig.fetch;
     for (const [k, v] of Object.entries(prevEnv)) {
@@ -811,7 +837,7 @@ test('Auth cookie options - uses sameSite none + secure in production', () => {
   }
 });
 
-test('SMTP config & handshake verification - strips App Password spaces and auto-detects port 465 TLS', async () => {
+test('SMTP config & handshake verification enforces implicit TLS and STARTTLS', async () => {
   const keys = ['EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_SECURE', 'EMAIL_USER', 'EMAIL_PASS'];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 
@@ -825,12 +851,42 @@ test('SMTP config & handshake verification - strips App Password spaces and auto
     const cfg465 = getSmtpConfig();
     assert.strictEqual(cfg465.port, 465);
     assert.strictEqual(cfg465.secure, true);
+    assert.strictEqual(cfg465.requireTLS, false);
     assert.strictEqual(cfg465.pass, 'abcdefghijklmnop');
 
     process.env.EMAIL_PORT = '587';
     const cfg587 = getSmtpConfig();
     assert.strictEqual(cfg587.port, 587);
     assert.strictEqual(cfg587.secure, false);
+    assert.strictEqual(cfg587.requireTLS, true);
+
+    const nodemailer = require('nodemailer');
+    const originalCreateTransport = nodemailer.createTransport;
+    let transportConfig;
+    nodemailer.createTransport = (config) => { transportConfig = config; return { config }; };
+    try {
+      createSmtpTransporter();
+      assert.strictEqual(transportConfig.secure, false);
+      assert.strictEqual(transportConfig.requireTLS, true);
+      assert.strictEqual(transportConfig.tls.minVersion, 'TLSv1.2');
+
+      process.env.EMAIL_PORT = '465';
+      createSmtpTransporter();
+      assert.strictEqual(transportConfig.secure, true);
+      assert.strictEqual(transportConfig.requireTLS, false);
+    } finally {
+      nodemailer.createTransport = originalCreateTransport;
+    }
+
+    process.env.EMAIL_PORT = 'not-a-port';
+    assert.strictEqual(isSmtpConfigured(), false);
+    assert.match(getSmtpConfig().configError, /EMAIL_PORT/);
+    process.env.EMAIL_PORT = '587';
+    process.env.EMAIL_SECURE = 'true';
+    assert.strictEqual(isSmtpConfigured(), false);
+    delete process.env.EMAIL_SECURE;
+
+    process.env.EMAIL_PORT = '587';
 
     const okHandshake = await verifySmtpHandshake({ verify: async () => true });
     assert.strictEqual(okHandshake.ok, true);
@@ -843,11 +899,148 @@ test('SMTP config & handshake verification - strips App Password spaces and auto
     });
     assert.strictEqual(failHandshake.ok, false);
     assert.strictEqual(failHandshake.error, 'Connection timeout');
+
+    const credentialError = await verifySmtpHandshake({
+      verify: async () => { throw new Error('Authentication failed for sender@gmail.com using abcd efgh ijkl mnop'); }
+    });
+    assert.doesNotMatch(credentialError.error, /abcd|sender@gmail\.com/);
+    assert.match(credentialError.error, /\[redacted\]/);
   } finally {
     for (const k of keys) {
       if (prev[k] === undefined) delete process.env[k];
       else process.env[k] = prev[k];
     }
+  }
+});
+
+test('JWT secret and credentialed CORS fail closed for unsafe configuration', () => {
+  assert.throws(() => assertRequiredSecrets({}), /JWT_SECRET/);
+  assert.throws(() => getJwtSecret({ JWT_SECRET: 'short' }), /32 characters/);
+  assert.throws(() => getJwtSecret({ JWT_SECRET: 'REPLACE_WITH_A_RANDOM_SECRET_OF_AT_LEAST_32_CHARACTERS' }), /randomly generated/);
+  const env = { NODE_ENV: 'production', CLIENT_URL: 'https://bloodhero.example,https://app.example/path' };
+  assert.deepStrictEqual([...getAllowedOrigins(env)].sort(), ['https://app.example', 'https://bloodhero.example']);
+  assert.strictEqual(isOriginAllowed('https://bloodhero.example', env), true);
+  assert.strictEqual(isOriginAllowed('https://attacker.vercel.app', env), false);
+  assert.strictEqual(isOriginAllowed(undefined, env), true);
+});
+
+test('OTP email keeps the code out of its subject and escapes contact form HTML', async () => {
+  const keys = ['BREVO_API_KEY', 'EMAIL_FROM', 'RESEND_API_KEY', 'EMAIL_WEBHOOK_URL', 'EMAIL_HOST', 'EMAIL_USER', 'EMAIL_PASS', 'ALLOW_DEV_EMAIL_FALLBACK', 'NODE_ENV'];
+  const prev = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const previousFetch = global.fetch;
+  const requests = [];
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.BREVO_API_KEY = 'brevo-test-secret';
+    process.env.EMAIL_FROM = '"Blood Hero" <sender@example.com>';
+    global.fetch = async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      return { ok: true, status: 201, json: async () => ({ messageId: 'mail-test' }) };
+    };
+
+    await sendOtpEmail('person@example.com', '123456');
+    assert.doesNotMatch(requests[0].subject, /123456/);
+    assert.match(requests[0].htmlContent, />123456</);
+
+    await sendContactInquiryEmail({
+      name: '<script>alert(1)</script>',
+      email: 'person@example.com',
+      phone: '',
+      subject: '<img src=x onerror=alert(1)>',
+      message: '<script>steal()</script>'
+    });
+    assert.doesNotMatch(requests[1].htmlContent, /<script>|<img src=x/);
+    assert.match(requests[1].htmlContent, /&lt;script&gt;/);
+
+    global.fetch = async () => ({ ok: false, status: 401, json: async () => ({ message: 'rejected brevo-test-secret' }) });
+    const failed = await sendEmail({ to: 'person@example.com', subject: 'Test', html: '<p>Test</p>' });
+    assert.doesNotMatch(failed.error, /brevo-test-secret/);
+    assert.match(failed.error, /\[redacted\]/);
+
+    process.env.NODE_ENV = 'development';
+    process.env.ALLOW_DEV_EMAIL_FALLBACK = 'true';
+    const previousLog = console.log;
+    const previousError = console.error;
+    const emitted = [];
+    console.log = (...args) => emitted.push(args.join(' '));
+    console.error = (...args) => emitted.push(args.join(' '));
+    try {
+      await sendOtpEmail('person@example.com', '987654');
+    } finally {
+      console.log = previousLog;
+      console.error = previousError;
+    }
+    assert.ok(!emitted.join('\n').includes('987654'));
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    global.fetch = previousFetch;
+  }
+});
+
+test('OTP digests are keyed, one-time, and stop accepting codes after five attempts', async () => {
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
+  const original = { findOne: OTP.findOne, updateOne: OTP.updateOne, deleteOne: OTP.deleteOne };
+  try {
+    assert.strictEqual(OTP_MAX_ATTEMPTS, 5);
+    assert.strictEqual(OTP_RESEND_COOLDOWN_MS, 60 * 1000);
+    const code = '123456';
+    const otpRecord = { _id: 'otp_test', otp: hashOtp('User@example.com', 'RESET_PASSWORD', code), attempts: 0 };
+    assert.notStrictEqual(otpRecord.otp, code);
+
+    let updates = 0;
+    let consumed = false;
+    OTP.findOne = async () => (otpRecord.attempts < OTP_MAX_ATTEMPTS && !consumed ? otpRecord : null);
+    OTP.updateOne = async (_query, update) => {
+      updates += 1;
+      otpRecord.attempts += update.$inc.attempts;
+      return { modifiedCount: 1 };
+    };
+    OTP.deleteOne = async () => { consumed = true; return { deletedCount: 1 }; };
+
+    for (let attempt = 0; attempt < OTP_MAX_ATTEMPTS; attempt += 1) {
+      assert.strictEqual(await findValidOtp('user@example.com', '999999', 'RESET_PASSWORD'), null);
+    }
+    assert.strictEqual(updates, OTP_MAX_ATTEMPTS);
+    assert.strictEqual(await findValidOtp('user@example.com', code, 'RESET_PASSWORD'), null);
+
+    otpRecord.attempts = 0;
+    consumed = false;
+    const valid = await findValidOtp('USER@example.com', code, 'RESET_PASSWORD');
+    assert.strictEqual(valid, otpRecord);
+    assert.strictEqual(consumed, true);
+    assert.strictEqual(await findValidOtp('user@example.com', code, 'RESET_PASSWORD'), null);
+  } finally {
+    OTP.findOne = original.findOne;
+    OTP.updateOne = original.updateOne;
+    OTP.deleteOne = original.deleteOne;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test('OTP resend is throttled for one minute per email and purpose', async () => {
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
+  const originalFindOne = OTP.findOne;
+  const originalDeleteMany = OTP.deleteMany;
+  const originalCreate = OTP.create;
+  let changed = false;
+  try {
+    OTP.findOne = async () => ({ sentAt: new Date(Date.now() - 1000) });
+    OTP.deleteMany = async () => { changed = true; };
+    OTP.create = async () => { changed = true; };
+    await assert.rejects(issueAndSendOtp('user@example.com', 'VERIFY_EMAIL'), (error) => error.statusCode === 429);
+    assert.strictEqual(changed, false);
+  } finally {
+    OTP.findOne = originalFindOne;
+    OTP.deleteMany = originalDeleteMany;
+    OTP.create = originalCreate;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
   }
 });
 
