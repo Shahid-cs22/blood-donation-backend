@@ -12,6 +12,7 @@ const {
   verifyEmailConfiguration,
   sendEmail,
   sendOtpEmail,
+  sendUrgentBloodAlert,
   sendContactInquiryEmail
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
@@ -1047,6 +1048,51 @@ test('OTP resend is throttled for one minute per email and purpose', async () =>
     OTP.create = originalCreate;
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test('Urgent blood alert unwraps Mongoose documents before escaping HTML', async () => {
+  const keys = ['BREVO_API_KEY', 'EMAIL_FROM', 'RESEND_API_KEY', 'EMAIL_WEBHOOK_URL', 'EMAIL_HOST', 'EMAIL_USER', 'EMAIL_PASS', 'CLIENT_URL'];
+  const prev = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const prevFetch = global.fetch;
+
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.BREVO_API_KEY = 'brevo-alert-key';
+    process.env.EMAIL_FROM = '"Blood Hero" <alerts@example.com>';
+    process.env.CLIENT_URL = 'https://bloodhero-nagercoil.vercel.app';
+
+    let sentPayload;
+    global.fetch = async (_url, options) => {
+      sentPayload = JSON.parse(options.body);
+      return { ok: true, status: 201, json: async () => ({ messageId: 'alert-msg-1' }) };
+    };
+
+    const mongooseDocLike = {
+      $__: { activePaths: {} },
+      toObject: () => ({
+        patientName: 'Ananya <Test>',
+        bloodGroup: 'O-',
+        unitsRequired: 2,
+        hospitalName: 'KIMS Hospital',
+        city: 'Nagercoil',
+        priority: 'Critical',
+        requiredDate: new Date('2026-12-12T00:00:00Z')
+      })
+    };
+
+    const res = await sendUrgentBloodAlert('donor@example.com', 'Arshad', mongooseDocLike);
+    assert.strictEqual(res.delivered, true);
+    assert.match(sentPayload.htmlContent, /Ananya &lt;Test&gt;/);
+    assert.match(sentPayload.htmlContent, /KIMS Hospital, Nagercoil/);
+    assert.match(sentPayload.htmlContent, /2 Unit\(s\)/);
+    assert.match(sentPayload.htmlContent, /Critical/);
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    global.fetch = prevFetch;
   }
 });
 

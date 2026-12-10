@@ -450,8 +450,12 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
  * Send Urgent Blood Request Alert to Matching Donors
  */
 const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
-  const safe = Object.fromEntries(Object.entries(requestDetails).map(([key, value]) => [key, escapeHtml(value)]));
-  const title = `🚨 URGENT: Blood Needed for Patient (${requestDetails.bloodGroup})`;
+  const rawRequest =
+    requestDetails && typeof requestDetails.toObject === 'function'
+      ? requestDetails.toObject()
+      : (requestDetails || {});
+  const safe = Object.fromEntries(Object.entries(rawRequest).map(([key, value]) => [key, escapeHtml(value)]));
+  const title = `🚨 URGENT: Blood Needed for Patient (${safe.bloodGroup})`;
   const bodyHtml = `
     <p>Dear <strong>${escapeHtml(donorName)}</strong>,</p>
     <p>An urgent blood request matching your blood group (<strong>${safe.bloodGroup}</strong>) has been posted near you:</p>

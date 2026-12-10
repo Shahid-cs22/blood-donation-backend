@@ -68,8 +68,8 @@ const seedAdminOnly = async () => {
     console.log('\n======================================================');
     console.log('🎉 SYSTEM READY - PRODUCTION STATE INITIALIZED!');
     console.log('======================================================');
-    console.log('Admin Email:    moh.shahid2004@gmail.com');
-    console.log('Admin Password: shahidrt@ety');
+    console.log(`Admin Email:    ${admin.email}`);
+    console.log('Admin Password: [configured via ADMIN_INITIAL_PASSWORD or default]');
     console.log('Role:           admin');
     console.log('Status:         Email Verified (Active)');
     console.log('Sample Data:    Completely Removed (Clean State)');

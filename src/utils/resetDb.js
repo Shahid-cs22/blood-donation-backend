@@ -61,7 +61,7 @@ const resetDatabase = async () => {
     console.log('======================================================');
     console.log(`Admin Name:     ${admin.name}`);
     console.log(`Admin Email:    ${admin.email}`);
-    console.log(`Admin Password: shahidrt@ety`);
+    console.log(`Admin Password: [configured via ADMIN_INITIAL_PASSWORD or default]`);
     console.log(`Role:           ${admin.role}`);
     console.log(`Email Verified: ${admin.isEmailVerified}`);
     console.log('All sample data (donors, requests, camps) have been purged.');

@@ -13,6 +13,7 @@ const CampRegistration = require('../src/models/CampRegistration');
 const ContactRequest = require('../src/models/ContactRequest');
 const Notification = require('../src/models/Notification');
 const OTP = require('../src/models/OTP');
+const { hashOtp } = require('../src/controllers/authController');
 
 const PORT = process.env.PORT || 5000;
 
@@ -139,12 +140,26 @@ async function runE2ETests() {
 
     const otpDoc = await OTP.findOne({ email: testEmail, purpose: 'VERIFY_EMAIL' }).lean();
     assert.ok(otpDoc && otpDoc.otp, 'OTP record must exist in MongoDB');
+    assert.match(otpDoc.otp, /^[a-f0-9]{64}$/, 'Stored OTP must be an HMAC-SHA256 hex digest');
+
+    const knownVerifyOtp = '482913';
+    await OTP.updateOne(
+      { _id: otpDoc._id },
+      { $set: { otp: hashOtp(testEmail, 'VERIFY_EMAIL', knownVerifyOtp), attempts: 0 } }
+    );
+
+    const wrongVerifyRes = await request('POST', '/api/auth/verify-email', {
+      email: testEmail,
+      otp: '000000'
+    });
+    assert.strictEqual(wrongVerifyRes.status, 400, 'Wrong OTP code must fail verification');
 
     const verifyRes = await request('POST', '/api/auth/verify-email', {
       email: testEmail,
-      otp: otpDoc.otp
+      otp: knownVerifyOtp
     });
     assert.strictEqual(verifyRes.status, 200, `Verify OTP failed: ${verifyRes.data?.message}`);
+    assert.strictEqual(await OTP.findOne({ _id: otpDoc._id }), null, 'Verified OTP must be deleted atomically');
     const userToken = verifyRes.data.token;
     assert.ok(userToken, 'JWT token must be issued after verification');
     console.log('6. Signup & OTP Email Verification: ✅ Passed');
@@ -341,6 +356,17 @@ async function runE2ETests() {
     const forgotRes = await request('POST', '/api/auth/forgot-password', { email: testEmail });
     assert.strictEqual(forgotRes.status, 200, `Forgot password failed: ${forgotRes.data?.message}`);
 
+    const throttledResend = await request('POST', '/api/auth/resend-otp', {
+      email: testEmail,
+      purpose: 'RESET_PASSWORD'
+    });
+    assert.strictEqual(throttledResend.status, 429, 'Immediate OTP resend within 60s must be throttled');
+
+    await OTP.updateOne(
+      { email: testEmail, purpose: 'RESET_PASSWORD' },
+      { $set: { sentAt: new Date(Date.now() - 65 * 1000) } }
+    );
+
     const resendResetRes = await request('POST', '/api/auth/resend-otp', {
       email: testEmail,
       purpose: 'RESET_PASSWORD'
@@ -349,14 +375,22 @@ async function runE2ETests() {
 
     const resetOtpDoc = await OTP.findOne({ email: testEmail, purpose: 'RESET_PASSWORD' }).lean();
     assert.ok(resetOtpDoc && resetOtpDoc.otp, 'Password reset OTP must exist in MongoDB');
+    assert.match(resetOtpDoc.otp, /^[a-f0-9]{64}$/, 'Reset OTP must be stored as an HMAC-SHA256 digest');
+
+    const knownResetOtp = '659284';
+    await OTP.updateOne(
+      { _id: resetOtpDoc._id },
+      { $set: { otp: hashOtp(testEmail, 'RESET_PASSWORD', knownResetOtp), attempts: 0 } }
+    );
 
     const newPassword = 'ResetPassword@456';
     const resetRes = await request('POST', '/api/auth/reset-password', {
       email: testEmail,
-      otp: resetOtpDoc.otp,
+      otp: knownResetOtp,
       newPassword
     });
     assert.strictEqual(resetRes.status, 200, `Reset password failed: ${resetRes.data?.message}`);
+    assert.strictEqual(await OTP.findOne({ _id: resetOtpDoc._id }), null, 'Reset OTP must be deleted after use');
 
     const reloginRes = await request('POST', '/api/auth/login', {
       email: testEmail,
