@@ -23,6 +23,8 @@ const DonationCamp = require('../src/models/DonationCamp');
 const CampRegistration = require('../src/models/CampRegistration');
 const OTP = require('../src/models/OTP');
 const { escapeRegex, buildCaseInsensitiveRegex } = require('../src/utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../src/utils/query');
+const { protect, optionalProtect } = require('../src/middleware/auth');
 const {
   generate6DigitOtp,
   hashOtp,
@@ -41,9 +43,9 @@ const {
 const { getJwtSecret, assertRequiredSecrets } = require('../src/config/security');
 const { getAllowedOrigins, isOriginAllowed } = require('../src/config/cors');
 const { createDonor } = require('../src/controllers/donorController');
-const { updateDonorAdmin } = require('../src/controllers/adminController');
+const { updateDonorAdmin, exportCsv, updateUserRole } = require('../src/controllers/adminController');
 const { updateDonationStatus } = require('../src/controllers/donationController');
-const { updateRequestStatus } = require('../src/controllers/bloodRequestController');
+const { getAllRequests, updateRequestStatus } = require('../src/controllers/bloodRequestController');
 const { deleteCamp } = require('../src/controllers/campController');
 const {
   calculateAge,
@@ -1179,6 +1181,176 @@ test('OTP delivery failure in production cleans up undelivered record so retries
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  }
+});
+
+test('Query sanitization blocks operator objects and clamps pagination bounds', () => {
+  assert.strictEqual(sanitizeScalarFilter({ $ne: 'Pending' }), '');
+  assert.strictEqual(sanitizeScalarFilter(['Approved']), '');
+  assert.strictEqual(sanitizeScalarFilter('  Urgent '), 'Urgent');
+
+  assert.deepStrictEqual(parsePagination('-3', '5000', { defaultLimit: 12, maxLimit: 100 }), {
+    pageNum: 1,
+    limitNum: 100,
+    skip: 0
+  });
+  assert.deepStrictEqual(parsePagination('2', '25', { defaultLimit: 12, maxLimit: 100 }), {
+    pageNum: 2,
+    limitNum: 25,
+    skip: 25
+  });
+});
+
+test('Auth middleware enforces CSRF header for cookie mutations and tokenVersion revocation', async () => {
+  const jwt = require('jsonwebtoken');
+  const prevSecret = process.env.JWT_SECRET;
+  const origFindById = User.findById;
+
+  const createMockRes = () => ({
+    statusCode: 200,
+    body: null,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    }
+  });
+
+  try {
+    process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
+    const token = jwt.sign({ id: 'u1', v: 0 }, process.env.JWT_SECRET);
+    User.findById = () => ({
+      select: async () => ({ _id: 'u1', role: 'user', isSuspended: false, tokenVersion: 1 })
+    });
+
+    const csrfRes = createMockRes();
+    let nextCalled = false;
+    await protect(
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        cookies: { token }
+      },
+      csrfRes,
+      () => { nextCalled = true; }
+    );
+    assert.strictEqual(nextCalled, false);
+    assert.strictEqual(csrfRes.statusCode, 403);
+
+    const revokedRes = createMockRes();
+    await protect(
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        cookies: { token }
+      },
+      revokedRes,
+      () => { nextCalled = true; }
+    );
+    assert.strictEqual(nextCalled, false);
+    assert.strictEqual(revokedRes.statusCode, 401);
+
+    let optionalNext = false;
+    await optionalProtect({ method: 'GET', headers: { authorization: 'Bearer invalid.jwt' } }, createMockRes(), () => {
+      optionalNext = true;
+    });
+    assert.strictEqual(optionalNext, true);
+  } finally {
+    User.findById = origFindById;
+    if (prevSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = prevSecret;
+  }
+});
+
+test('Admin CSV export neutralizes spreadsheet formulas and updateUserRole blocks self-demotion', async () => {
+  const origDonorFind = Donor.find;
+  let sentCsv = '';
+  try {
+    Donor.find = () => ({
+      lean: async () => [
+        {
+          name: '=CMD("calc")',
+          bloodGroup: 'O+',
+          age: 25,
+          gender: 'Male',
+          mobileNumber: '+919999999999',
+          email: 'test@example.com',
+          city: 'City "Main"',
+          district: 'Kanyakumari',
+          isAvailable: true,
+          totalDonations: 2
+        }
+      ]
+    });
+
+    await exportCsv(
+      { params: { type: 'donors' } },
+      {
+        setHeader() {},
+        status() { return this; },
+        send(payload) { sentCsv = payload; return this; }
+      },
+      (err) => { throw err; }
+    );
+
+    assert.ok(sentCsv.includes("\"'=CMD(\"\"calc\"\")\""), `Expected formula prefix neutralization, got: ${sentCsv}`);
+    assert.ok(sentCsv.includes('"\'+919999999999"'));
+
+    let selfRoleStatus = 200;
+    await updateUserRole(
+      { params: { id: 'admin-1' }, body: { role: 'user' }, user: { _id: 'admin-1' } },
+      {
+        status(code) { selfRoleStatus = code; return this; },
+        json() { return this; }
+      },
+      (err) => { throw err; }
+    );
+    assert.strictEqual(selfRoleStatus, 400);
+  } finally {
+    Donor.find = origDonorFind;
+  }
+});
+
+test('Admin blood request list includes closed statuses on status=All and rejects invalid owner transitions', async () => {
+  const origCount = BloodRequest.countDocuments;
+  const origAggregate = BloodRequest.aggregate;
+  const origFindById = BloodRequest.findById;
+  const capturedMatches = [];
+
+  try {
+    BloodRequest.countDocuments = async (query) => {
+      capturedMatches.push(query);
+      return 0;
+    };
+    BloodRequest.aggregate = async () => [];
+
+    const mockRes = { status() { return this; }, json() { return this; } };
+    await getAllRequests({ query: { status: 'All' }, user: { role: 'admin' } }, mockRes, (e) => { throw e; });
+    assert.strictEqual(capturedMatches[0].status, undefined);
+
+    await getAllRequests({ query: { status: 'All' } }, mockRes, (e) => { throw e; });
+    assert.ok(Array.isArray(capturedMatches[1].status?.$in));
+    assert.ok(!capturedMatches[1].status.$in.includes('Fulfilled'));
+
+    BloodRequest.findById = async () => ({
+      _id: 'r1',
+      requesterId: 'u1',
+      status: 'Pending'
+    });
+    let transitionStatus = 200;
+    await updateRequestStatus(
+      { params: { id: 'r1' }, body: { status: 'Fulfilled' }, user: { _id: 'u1', role: 'user' } },
+      { status(code) { transitionStatus = code; return this; }, json() { return this; } },
+      (e) => { throw e; }
+    );
+    assert.strictEqual(transitionStatus, 403);
+  } finally {
+    BloodRequest.countDocuments = origCount;
+    BloodRequest.aggregate = origAggregate;
+    BloodRequest.findById = origFindById;
   }
 });
 

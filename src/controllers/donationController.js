@@ -4,12 +4,27 @@ const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
 const { calculateAge, normalizeDonorGender } = require('../services/donorImportService');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
 
 // Helper to generate unique Donation ID: DON-YYYY-XXXX
 const generateDonationId = () => {
   const year = new Date().getFullYear();
   const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `DON-${year}-${rand}`;
+};
+
+// Recompute totalDonations and latest lastDonationDate from Completed donations
+const syncDonorStats = async (donorId) => {
+  if (!donorId) return;
+  const completed = await Donation.find({ donorId, status: 'Completed' })
+    .sort({ donationDate: -1 })
+    .select('donationDate')
+    .lean();
+
+  await Donor.findByIdAndUpdate(donorId, {
+    totalDonations: completed.length,
+    lastDonationDate: completed[0]?.donationDate || null
+  });
 };
 
 /**
@@ -38,7 +53,15 @@ exports.createDonation = async (req, res, next) => {
       });
     }
 
-    const bloodType = bloodGroup || (donor ? donor.bloodGroup : null);
+    const parsedDate = new Date(donationDate);
+    if (Number.isNaN(parsedDate.getTime())) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid donation date.'
+      });
+    }
+
+    const bloodType = sanitizeScalarFilter(bloodGroup) || (donor ? donor.bloodGroup : '');
     if (!bloodType) {
       return res.status(400).json({
         success: false,
@@ -46,14 +69,18 @@ exports.createDonation = async (req, res, next) => {
       });
     }
 
-    // If no donor profile yet, create a basic donor record or use existing
     let donorId;
     if (donor) {
       donorId = donor._id;
     } else {
-      const dob = req.user.dateOfBirth || new Date('2000-01-01');
-      const computedAge = calculateAge(dob);
-      const validAge = !Number.isNaN(computedAge) && computedAge >= 18 && computedAge <= 65 ? computedAge : 24;
+      const dob = req.user.dateOfBirth ? new Date(req.user.dateOfBirth) : null;
+      const computedAge = dob ? calculateAge(dob) : NaN;
+      if (!dob || Number.isNaN(computedAge) || computedAge < 18 || computedAge > 65) {
+        return res.status(400).json({
+          success: false,
+          message: 'Eligible donor age (18-65) is required. Please complete your Donor Registration profile first.'
+        });
+      }
 
       donor = await Donor.create({
         userId: req.user._id,
@@ -62,10 +89,10 @@ exports.createDonation = async (req, res, next) => {
         mobileNumber: req.user.mobileNumber,
         bloodGroup: bloodType,
         dateOfBirth: dob,
-        age: validAge,
+        age: computedAge,
         gender: normalizeDonorGender(req.user.gender),
-        district: donationLocation,
-        city: donationLocation
+        district: String(donationLocation).trim(),
+        city: String(donationLocation).trim()
       });
       donorId = donor._id;
     }
@@ -78,20 +105,19 @@ exports.createDonation = async (req, res, next) => {
       userId: req.user._id,
       donorName: req.user.name,
       bloodGroup: bloodType,
-      donationDate,
-      donationLocation,
-      hospitalName,
+      donationDate: parsedDate,
+      donationLocation: String(donationLocation).trim(),
+      hospitalName: String(hospitalName).trim(),
       donationType,
-      units: parseInt(units, 10) || 1,
+      units: Math.max(1, Math.min(5, parseInt(units, 10) || 1)),
       status: 'Scheduled',
       notes
     });
 
-    // Create In-App Notification
     await Notification.create({
       recipientId: req.user._id,
       title: 'Donation Scheduled',
-      message: `Your donation appointment (${donationId}) at ${hospitalName} is scheduled for ${new Date(donationDate).toLocaleDateString()}.`,
+      message: `Your donation appointment (${donationId}) at ${donation.hospitalName} is scheduled for ${parsedDate.toLocaleDateString()}.`,
       type: 'donation',
       link: '/dashboard'
     });
@@ -141,7 +167,9 @@ exports.getMyDonations = async (req, res, next) => {
  */
 exports.getAllDonations = async (req, res, next) => {
   try {
-    const { status, bloodGroup, search, page = 1, limit = 20 } = req.query;
+    const status = sanitizeScalarFilter(req.query.status);
+    const bloodGroup = sanitizeScalarFilter(req.query.bloodGroup);
+    const search = sanitizeScalarFilter(req.query.search);
 
     const query = {};
     if (status && status !== 'All') query.status = status;
@@ -155,9 +183,10 @@ exports.getAllDonations = async (req, res, next) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 20,
+      maxLimit: 100
+    });
 
     const total = await Donation.countDocuments(query);
     const donations = await Donation.find(query)
@@ -192,7 +221,6 @@ exports.getDonationById = async (req, res, next) => {
       });
     }
 
-    // CRITICAL OWNERSHIP CHECK
     const isOwner = donation.userId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
@@ -219,7 +247,7 @@ exports.getDonationById = async (req, res, next) => {
  */
 exports.updateMyDonation = async (req, res, next) => {
   try {
-    let donation = await Donation.findById(req.params.id);
+    const donation = await Donation.findById(req.params.id);
     if (!donation) {
       return res.status(404).json({
         success: false,
@@ -227,7 +255,6 @@ exports.updateMyDonation = async (req, res, next) => {
       });
     }
 
-    // STRICT PERMISSION CHECK: Must be owner or admin
     const isOwner = donation.userId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
@@ -238,11 +265,10 @@ exports.updateMyDonation = async (req, res, next) => {
       });
     }
 
-    // Once completed, records cannot be edited by normal users
-    if (donation.status === 'Completed' && !isAdmin) {
+    if (['Completed', 'Cancelled'].includes(donation.status) && !isAdmin) {
       return res.status(400).json({
         success: false,
-        message: 'Completed donation records cannot be modified.'
+        message: `${donation.status} donation records cannot be modified.`
       });
     }
 
@@ -255,11 +281,17 @@ exports.updateMyDonation = async (req, res, next) => {
       notes
     } = req.body;
 
-    if (donationDate) donation.donationDate = donationDate;
-    if (donationLocation) donation.donationLocation = donationLocation;
-    if (hospitalName) donation.hospitalName = hospitalName;
+    if (donationDate !== undefined) {
+      const parsed = new Date(donationDate);
+      if (Number.isNaN(parsed.getTime())) {
+        return res.status(400).json({ success: false, message: 'Please provide a valid donation date.' });
+      }
+      donation.donationDate = parsed;
+    }
+    if (donationLocation) donation.donationLocation = String(donationLocation).trim();
+    if (hospitalName) donation.hospitalName = String(hospitalName).trim();
     if (donationType) donation.donationType = donationType;
-    if (units) donation.units = units;
+    if (units) donation.units = Math.max(1, Math.min(5, parseInt(units, 10) || 1));
     if (notes !== undefined) donation.notes = notes;
 
     await donation.save();
@@ -281,7 +313,7 @@ exports.updateMyDonation = async (req, res, next) => {
  */
 exports.updateDonationStatus = async (req, res, next) => {
   try {
-    const { status } = req.body;
+    const status = sanitizeScalarFilter(req.body.status);
     if (!status || !['Scheduled', 'Confirmed', 'Completed', 'Cancelled'].includes(status)) {
       return res.status(400).json({
         success: false,
@@ -297,7 +329,6 @@ exports.updateDonationStatus = async (req, res, next) => {
       });
     }
 
-    // Permissions check: User can cancel/confirm their own; Admin can do all
     const isOwner = donation.userId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
@@ -308,43 +339,71 @@ exports.updateDonationStatus = async (req, res, next) => {
       });
     }
 
-    if (status === 'Completed' && !isAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden. Only administrators can mark a donation Completed and issue certificates.'
-      });
+    if (!isAdmin) {
+      if (status === 'Completed') {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. Only administrators can mark a donation Completed and issue certificates.'
+        });
+      }
+      if (['Completed', 'Cancelled'].includes(donation.status)) {
+        return res.status(400).json({
+          success: false,
+          message: `${donation.status} donation appointments cannot be changed.`
+        });
+      }
+      if (!['Confirmed', 'Cancelled'].includes(status)) {
+        return res.status(403).json({
+          success: false,
+          message: 'You can only confirm or cancel an active scheduled donation.'
+        });
+      }
     }
 
-    donation.status = status;
+    const previousStatus = donation.status;
+    let updatedDonation;
 
-    // If marked completed, update donor stats & generate certificate
-    if (status === 'Completed' && !donation.certificateNumber) {
+    if (status === 'Completed') {
       const year = new Date().getFullYear();
       const rand = crypto.randomBytes(4).toString('hex').toUpperCase();
-      donation.certificateNumber = `CERT-${year}-${rand}`;
+      const certCode = donation.certificateNumber || `CERT-${year}-${rand}`;
 
-      // Update donor record
-      await Donor.findByIdAndUpdate(donation.donorId, {
-        $inc: { totalDonations: 1 },
-        lastDonationDate: donation.donationDate || new Date()
-      });
+      updatedDonation = await Donation.findOneAndUpdate(
+        { _id: donation._id, status: { $ne: 'Completed' } },
+        { status: 'Completed', certificateNumber: certCode },
+        { new: true }
+      );
 
-      // Notification
+      if (!updatedDonation) {
+        return res.status(200).json({
+          success: true,
+          message: 'Donation is already marked Completed.',
+          donation
+        });
+      }
+
+      await syncDonorStats(updatedDonation.donorId);
+
       await Notification.create({
-        recipientId: donation.userId,
+        recipientId: updatedDonation.userId,
         title: 'Donation Completed! 🎉',
-        message: `Thank you for saving lives! Your donation ${donation.donationId} has been verified. Certificate #${donation.certificateNumber} is now ready.`,
+        message: `Thank you for saving lives! Your donation ${updatedDonation.donationId} has been verified. Certificate #${updatedDonation.certificateNumber} is now ready.`,
         type: 'donation',
         link: '/dashboard'
       });
-    }
+    } else {
+      donation.status = status;
+      updatedDonation = await donation.save();
 
-    await donation.save();
+      if (previousStatus === 'Completed') {
+        await syncDonorStats(updatedDonation.donorId);
+      }
+    }
 
     res.status(200).json({
       success: true,
       message: `Donation status updated to ${status}.`,
-      donation
+      donation: updatedDonation
     });
   } catch (error) {
     next(error);
@@ -376,8 +435,20 @@ exports.cancelMyDonation = async (req, res, next) => {
       });
     }
 
+    if (donation.status === 'Completed' && !isAdmin) {
+      return res.status(400).json({
+        success: false,
+        message: 'Completed donations cannot be cancelled.'
+      });
+    }
+
+    const wasCompleted = donation.status === 'Completed';
     donation.status = 'Cancelled';
     await donation.save();
+
+    if (wasCompleted) {
+      await syncDonorStats(donation.donorId);
+    }
 
     res.status(200).json({
       success: true,
@@ -387,4 +458,3 @@ exports.cancelMyDonation = async (req, res, next) => {
     next(error);
   }
 };
-

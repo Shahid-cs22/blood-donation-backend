@@ -7,6 +7,15 @@ const { sendTestEmail } = require('../services/emailService');
 const { importDonorsFromPayload } = require('../services/donorImportService');
 const { applyDonorUpdates } = require('./donorController');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
+
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const escapeCsvCell = (value) => {
+  const raw = String(value == null ? '' : value);
+  const safe = FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+};
+const formatCsvRow = (fields) => fields.map(escapeCsvCell).join(',') + '\n';
 
 /**
  * @desc    Get High-Level Admin Dashboard Statistics & Analytics
@@ -85,11 +94,13 @@ exports.getDashboardStats = async (req, res, next) => {
  */
 exports.getUsers = async (req, res, next) => {
   try {
-    const { role, isSuspended, search, page = 1, limit = 20 } = req.query;
+    const role = sanitizeScalarFilter(req.query.role);
+    const isSuspended = sanitizeScalarFilter(req.query.isSuspended);
+    const search = sanitizeScalarFilter(req.query.search);
 
     const query = {};
     if (role && role !== 'All') query.role = role;
-    if (isSuspended !== undefined && isSuspended !== '') query.isSuspended = isSuspended === 'true';
+    if (isSuspended !== '') query.isSuspended = isSuspended === 'true';
     if (search) {
       const searchRegex = buildCaseInsensitiveRegex(search);
       query.$or = [
@@ -99,9 +110,10 @@ exports.getUsers = async (req, res, next) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 20,
+      maxLimit: 100
+    });
 
     const total = await User.countDocuments(query);
     const users = await User.find(query)
@@ -163,6 +175,13 @@ exports.updateUserRole = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Role must be user or admin.' });
     }
 
+    if (req.params.id === req.user._id.toString() && role !== 'admin') {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot remove your own administrator role.'
+      });
+    }
+
     const user = await User.findByIdAndUpdate(req.params.id, { role }, { new: true });
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
@@ -185,7 +204,9 @@ exports.updateUserRole = async (req, res, next) => {
  */
 exports.getDonorsAdmin = async (req, res, next) => {
   try {
-    const { bloodGroup, status, search, page = 1, limit = 20 } = req.query;
+    const bloodGroup = sanitizeScalarFilter(req.query.bloodGroup);
+    const status = sanitizeScalarFilter(req.query.status);
+    const search = sanitizeScalarFilter(req.query.search);
 
     const query = {};
     if (bloodGroup && bloodGroup !== 'All') query.bloodGroup = bloodGroup;
@@ -200,9 +221,10 @@ exports.getDonorsAdmin = async (req, res, next) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 20,
+      maxLimit: 100
+    });
 
     const total = await Donor.countDocuments(query);
     const donors = await Donor.find(query)
@@ -280,7 +302,18 @@ exports.exportCsv = async (req, res, next) => {
       const donors = await Donor.find().lean();
       let csv = 'Name,Blood Group,Age,Gender,Phone,Email,City,District,Available,Total Donations\n';
       donors.forEach(d => {
-        csv += `"${d.name}","${d.bloodGroup}","${d.age}","${d.gender}","${d.mobileNumber}","${d.email || 'Not Provided'}","${d.city}","${d.district}","${d.isAvailable}","${d.totalDonations}"\n`;
+        csv += formatCsvRow([
+          d.name,
+          d.bloodGroup,
+          d.age,
+          d.gender,
+          d.mobileNumber,
+          d.email || 'Not Provided',
+          d.city,
+          d.district,
+          d.isAvailable,
+          d.totalDonations
+        ]);
       });
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="blood_donors.csv"');
@@ -291,7 +324,19 @@ exports.exportCsv = async (req, res, next) => {
       const requests = await BloodRequest.find().lean();
       let csv = 'Request ID,Patient Name,Blood Group,Units,Hospital,City,District,Priority,Status,Contact,Created At\n';
       requests.forEach(r => {
-        csv += `"${r.requestId}","${r.patientName}","${r.bloodGroup}","${r.unitsRequired}","${r.hospitalName}","${r.city}","${r.district}","${r.priority}","${r.status}","${r.contactNumber}","${new Date(r.createdAt).toISOString()}"\n`;
+        csv += formatCsvRow([
+          r.requestId,
+          r.patientName,
+          r.bloodGroup,
+          r.unitsRequired,
+          r.hospitalName,
+          r.city,
+          r.district,
+          r.priority,
+          r.status,
+          r.contactNumber,
+          new Date(r.createdAt).toISOString()
+        ]);
       });
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="blood_requests.csv"');
@@ -302,7 +347,18 @@ exports.exportCsv = async (req, res, next) => {
       const donations = await Donation.find().lean();
       let csv = 'Donation ID,Donor Name,Blood Group,Date,Hospital,Location,Type,Units,Status,Certificate\n';
       donations.forEach(d => {
-        csv += `"${d.donationId}","${d.donorName}","${d.bloodGroup}","${new Date(d.donationDate).toISOString()}","${d.hospitalName}","${d.donationLocation}","${d.donationType}","${d.units}","${d.status}","${d.certificateNumber || 'N/A'}"\n`;
+        csv += formatCsvRow([
+          d.donationId,
+          d.donorName,
+          d.bloodGroup,
+          new Date(d.donationDate).toISOString(),
+          d.hospitalName,
+          d.donationLocation,
+          d.donationType,
+          d.units,
+          d.status,
+          d.certificateNumber || 'N/A'
+        ]);
       });
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="donations.csv"');

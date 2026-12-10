@@ -10,14 +10,14 @@ const {
   updateCamp,
   deleteCamp
 } = require('../controllers/campController');
-const { protect } = require('../middleware/auth');
+const { protect, optionalProtect } = require('../middleware/auth');
 const { requireVerified } = require('../middleware/requireVerified');
 const { requireRole } = require('../middleware/requireRole');
 
 // Public
 router.get('/', getCamps);
 router.get('/me/registrations', protect, getMyCampRegistrations);
-router.get('/:id', getCampById);
+router.get('/:id', optionalProtect, getCampById);
 
 // User registration
 router.post('/:id/register', protect, requireVerified, registerForCamp);

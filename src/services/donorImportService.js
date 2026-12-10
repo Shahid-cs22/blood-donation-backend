@@ -118,7 +118,7 @@ const normalizeDonorRecord = (rawRecord, keyHint = '') => {
 
   const isAvailable =
     rawRecord.isAvailable !== undefined
-      ? Boolean(rawRecord.isAvailable)
+      ? normalizeAvailability(rawRecord.isAvailable)
       : normalizeAvailability(rawRecord.status);
 
   const addedAt = rawRecord.addedAt ? new Date(rawRecord.addedAt) : null;

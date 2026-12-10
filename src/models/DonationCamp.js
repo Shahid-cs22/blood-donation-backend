@@ -73,7 +73,8 @@ const donationCampSchema = new mongoose.Schema(
     },
     registeredCount: {
       type: Number,
-      default: 0
+      default: 0,
+      min: 0
     },
     status: {
       type: String,

@@ -1,5 +1,6 @@
 const Donor = require('../models/Donor');
 const User = require('../models/User');
+const ContactRequest = require('../models/ContactRequest');
 
 const {
   SUPPORTED_BLOOD_GROUPS,
@@ -8,6 +9,7 @@ const {
   normalizeEmail
 } = require('../services/donorImportService');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
 
 // Shared helper to validate and apply donor profile edits
 const applyDonorUpdates = (donor, body, { allowAdminFields = false } = {}) => {
@@ -113,10 +115,10 @@ const applyDonorUpdates = (donor, body, { allowAdminFields = false } = {}) => {
 
 exports.applyDonorUpdates = applyDonorUpdates;
 
-// Helper to mask phone number for privacy (+91 9876543210 -> +91 98••••••10)
+// Helper to mask phone number for privacy (+91 9876543210 -> +9••••••10 / 98••••••10)
 const maskPhone = (phone) => {
   if (!phone || phone.length < 6) return '••••••••••';
-  const first2 = phone.slice(0, 3);
+  const first2 = phone.slice(0, 2);
   const last2 = phone.slice(-2);
   return `${first2}••••••${last2}`;
 };
@@ -226,7 +228,12 @@ exports.createDonor = async (req, res, next) => {
  */
 exports.getDonors = async (req, res, next) => {
   try {
-    const { bloodGroup, district, city, state, isAvailable, search, page = 1, limit = 12 } = req.query;
+    const bloodGroup = sanitizeScalarFilter(req.query.bloodGroup);
+    const district = sanitizeScalarFilter(req.query.district);
+    const city = sanitizeScalarFilter(req.query.city);
+    const state = sanitizeScalarFilter(req.query.state);
+    const isAvailable = sanitizeScalarFilter(req.query.isAvailable);
+    const search = sanitizeScalarFilter(req.query.search);
 
     const query = {
       status: 'active'
@@ -248,7 +255,7 @@ exports.getDonors = async (req, res, next) => {
       query.state = { $regex: buildCaseInsensitiveRegex(state) };
     }
 
-    if (isAvailable !== undefined && isAvailable !== '') {
+    if (isAvailable !== '') {
       query.isAvailable = isAvailable === 'true';
     }
 
@@ -262,9 +269,10 @@ exports.getDonors = async (req, res, next) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 12;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 12,
+      maxLimit: 100
+    });
 
     const totalDonors = await Donor.countDocuments(query);
     const donors = await Donor.find(query)
@@ -451,6 +459,11 @@ exports.deleteMyDonorProfile = async (req, res, next) => {
         message: 'Donor profile not found.'
       });
     }
+
+    await ContactRequest.updateMany(
+      { donorId: donor._id, status: 'Pending' },
+      { status: 'Declined', donorNotes: 'Donor profile deactivated.' }
+    );
 
     res.status(200).json({
       success: true,

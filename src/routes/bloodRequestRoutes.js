@@ -9,13 +9,13 @@ const {
   updateRequestStatus,
   cancelMyRequest
 } = require('../controllers/bloodRequestController');
-const { protect } = require('../middleware/auth');
+const { protect, optionalProtect } = require('../middleware/auth');
 const { requireVerified } = require('../middleware/requireVerified');
 
 // Public requests feed
-router.get('/', getAllRequests);
+router.get('/', optionalProtect, getAllRequests);
 router.get('/me', protect, getMyRequests);
-router.get('/:id', getRequestById);
+router.get('/:id', optionalProtect, getRequestById);
 
 // Protected actions
 router.post('/', protect, requireVerified, createRequest);

@@ -9,13 +9,13 @@ const {
   toggleAvailability,
   deleteMyDonorProfile
 } = require('../controllers/donorController');
-const { protect } = require('../middleware/auth');
+const { protect, optionalProtect } = require('../middleware/auth');
 const { requireVerified } = require('../middleware/requireVerified');
 
 // Public search & view
-router.get('/', getDonors);
+router.get('/', optionalProtect, getDonors);
 router.get('/me', protect, getMyDonorProfile);
-router.get('/:id', getDonorById);
+router.get('/:id', optionalProtect, getDonorById);
 
 // Owner protected actions
 router.post('/', protect, requireVerified, createDonor);

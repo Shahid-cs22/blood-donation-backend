@@ -5,12 +5,31 @@ const Notification = require('../models/Notification');
 const { getCompatibleDonorGroups } = require('../services/matchingService');
 const { sendUrgentBloodAlert } = require('../services/emailService');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
+
+const ACTIVE_REQUEST_STATUSES = ['Pending', 'Approved', 'Donor Found', 'In Progress'];
+const CLOSED_REQUEST_STATUSES = ['Fulfilled', 'Cancelled', 'Rejected'];
+const VALID_REQUEST_STATUSES = [...ACTIVE_REQUEST_STATUSES, ...CLOSED_REQUEST_STATUSES];
 
 // Helper to generate unique Request ID: REQ-YYYY-XXXX
 const generateRequestId = () => {
   const year = new Date().getFullYear();
   const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `REQ-${year}-${rand}`;
+};
+
+const findMatchedDonorsForRequest = async ({ bloodGroup, district, city, requesterId }) => {
+  const compatibleGroups = getCompatibleDonorGroups(bloodGroup);
+  return Donor.find({
+    bloodGroup: { $in: compatibleGroups },
+    isAvailable: true,
+    status: 'active',
+    userId: { $ne: requesterId },
+    $or: [
+      { district: { $regex: buildCaseInsensitiveRegex(district) } },
+      { city: { $regex: buildCaseInsensitiveRegex(city) } }
+    ]
+  }).limit(15);
 };
 
 /**
@@ -46,19 +65,12 @@ exports.createRequest = async (req, res, next) => {
 
     const requestId = generateRequestId();
 
-    // Find compatible donor groups
-    const compatibleGroups = getCompatibleDonorGroups(bloodGroup);
-
-    // Auto-match donors in the district or city who are active & available
-    const matchedDonors = await Donor.find({
-      bloodGroup: { $in: compatibleGroups },
-      isAvailable: true,
-      status: 'active',
-      $or: [
-        { district: { $regex: buildCaseInsensitiveRegex(district) } },
-        { city: { $regex: buildCaseInsensitiveRegex(city) } }
-      ]
-    }).limit(15);
+    const matchedDonors = await findMatchedDonorsForRequest({
+      bloodGroup,
+      district,
+      city,
+      requesterId: req.user._id
+    });
 
     const matchedRecords = matchedDonors.map(donor => ({
       donorId: donor._id,
@@ -83,12 +95,11 @@ exports.createRequest = async (req, res, next) => {
       contactNumber,
       emergencyDescription,
       priority,
-      status: priority === 'Critical' ? 'Approved' : 'Pending', // Critical requests immediately approved to save life
+      status: priority === 'Critical' ? 'Approved' : 'Pending',
       matchedDonors: matchedRecords,
       notes
     });
 
-    // Notify matching donors (async background alerts)
     for (const donor of matchedDonors) {
       try {
         if (donor.userId) {
@@ -101,7 +112,6 @@ exports.createRequest = async (req, res, next) => {
           });
         }
 
-        // Email alert to donor when a valid email exists
         if (donor.email && donor.email.includes('@')) {
           sendUrgentBloodAlert(donor.email, donor.name, bloodRequest).catch(err => {
             console.error(`Email dispatch error for donor ${donor.email}:`, err.message);
@@ -112,7 +122,6 @@ exports.createRequest = async (req, res, next) => {
       }
     }
 
-    // Confirmation notification to requester
     await Notification.create({
       recipientId: req.user._id,
       title: 'Blood Request Submitted',
@@ -134,21 +143,35 @@ exports.createRequest = async (req, res, next) => {
 };
 
 /**
- * @desc    Get All Blood Requests (Public / Filtered feed)
+ * @desc    Get All Blood Requests (Public / Admin filtered feed)
  * @route   GET /api/blood-requests
- * @access  Public
+ * @access  Public (Optional Auth for Admin All view)
  */
 exports.getAllRequests = async (req, res, next) => {
   try {
-    const { bloodGroup, priority, status, district, city, search, page = 1, limit = 12 } = req.query;
+    const bloodGroup = sanitizeScalarFilter(req.query.bloodGroup);
+    const priority = sanitizeScalarFilter(req.query.priority);
+    const status = sanitizeScalarFilter(req.query.status);
+    const district = sanitizeScalarFilter(req.query.district);
+    const city = sanitizeScalarFilter(req.query.city);
+    const search = sanitizeScalarFilter(req.query.search);
 
+    const isAdmin = req.user?.role === 'admin';
     const query = {};
 
-    // By default for public feed, show Approved, Pending, or In Progress
-    if (status && status !== 'All') {
-      query.status = status;
+    if (status === 'All') {
+      // Admin dashboard needs visibility into all statuses; public 'All' remains active-only
+      if (!isAdmin) {
+        query.status = { $in: ACTIVE_REQUEST_STATUSES };
+      }
+    } else if (status && VALID_REQUEST_STATUSES.includes(status)) {
+      if (!isAdmin && CLOSED_REQUEST_STATUSES.includes(status)) {
+        query.status = { $in: ACTIVE_REQUEST_STATUSES };
+      } else {
+        query.status = status;
+      }
     } else {
-      query.status = { $in: ['Pending', 'Approved', 'Donor Found', 'In Progress'] };
+      query.status = { $in: ACTIVE_REQUEST_STATUSES };
     }
 
     if (bloodGroup && bloodGroup !== 'All') {
@@ -177,11 +200,11 @@ exports.getAllRequests = async (req, res, next) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 12;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 12,
+      maxLimit: 100
+    });
 
-    // Prioritize Critical -> Urgent -> Normal, newest first
     const total = await BloodRequest.countDocuments(query);
     const requests = await BloodRequest.aggregate([
       { $match: query },
@@ -201,8 +224,7 @@ exports.getAllRequests = async (req, res, next) => {
       },
       { $sort: { priorityWeight: 1, createdAt: -1 } },
       { $skip: skip },
-      { $limit: limitNum },
-      { $project: { priorityWeight: 0 } }
+      { $limit: limitNum }
     ]);
 
     res.status(200).json({
@@ -224,10 +246,7 @@ exports.getAllRequests = async (req, res, next) => {
  */
 exports.getMyRequests = async (req, res, next) => {
   try {
-    const requests = await BloodRequest.find({ requesterId: req.user._id })
-      .sort({ createdAt: -1 })
-      .populate('matchedDonors.donorId', 'name bloodGroup city district isAvailable');
-
+    const requests = await BloodRequest.find({ requesterId: req.user._id }).sort({ createdAt: -1 });
     res.status(200).json({
       success: true,
       count: requests.length,
@@ -239,9 +258,9 @@ exports.getMyRequests = async (req, res, next) => {
 };
 
 /**
- * @desc    Get Blood Request by ID
+ * @desc    Get Single Blood Request Details
  * @route   GET /api/blood-requests/:id
- * @access  Public
+ * @access  Public (Optional Auth)
  */
 exports.getRequestById = async (req, res, next) => {
   try {
@@ -265,13 +284,13 @@ exports.getRequestById = async (req, res, next) => {
 };
 
 /**
- * @desc    Update Blood Request (Strict Ownership / Admin)
+ * @desc    Update My Blood Request (Strict Ownership / Admin)
  * @route   PUT /api/blood-requests/:id
  * @access  Private
  */
 exports.updateMyRequest = async (req, res, next) => {
   try {
-    let request = await BloodRequest.findById(req.params.id);
+    const request = await BloodRequest.findById(req.params.id);
     if (!request) {
       return res.status(404).json({
         success: false,
@@ -279,7 +298,6 @@ exports.updateMyRequest = async (req, res, next) => {
       });
     }
 
-    // STRICT OWNERSHIP CHECK
     const isOwner = request.requesterId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
@@ -287,6 +305,13 @@ exports.updateMyRequest = async (req, res, next) => {
       return res.status(403).json({
         success: false,
         message: 'Forbidden: You cannot modify another user\'s blood request.'
+      });
+    }
+
+    if (CLOSED_REQUEST_STATUSES.includes(request.status) && !isAdmin) {
+      return res.status(400).json({
+        success: false,
+        message: `${request.status} blood requests cannot be modified.`
       });
     }
 
@@ -307,6 +332,11 @@ exports.updateMyRequest = async (req, res, next) => {
       notes
     } = req.body;
 
+    const matchingChanged =
+      (bloodGroup && bloodGroup !== request.bloodGroup) ||
+      (district && district !== request.district) ||
+      (city && city !== request.city);
+
     if (patientName) request.patientName = patientName;
     if (bloodGroup) request.bloodGroup = bloodGroup;
     if (unitsRequired) request.unitsRequired = unitsRequired;
@@ -321,6 +351,20 @@ exports.updateMyRequest = async (req, res, next) => {
     if (emergencyDescription) request.emergencyDescription = emergencyDescription;
     if (priority) request.priority = priority;
     if (notes !== undefined) request.notes = notes;
+
+    if (matchingChanged) {
+      const matchedDonors = await findMatchedDonorsForRequest({
+        bloodGroup: request.bloodGroup,
+        district: request.district,
+        city: request.city,
+        requesterId: request.requesterId
+      });
+      request.matchedDonors = matchedDonors.map(donor => ({
+        donorId: donor._id,
+        notifiedAt: new Date(),
+        response: 'Notified'
+      }));
+    }
 
     await request.save();
 
@@ -341,13 +385,12 @@ exports.updateMyRequest = async (req, res, next) => {
  */
 exports.updateRequestStatus = async (req, res, next) => {
   try {
-    const { status } = req.body;
-    const validStatuses = ['Pending', 'Approved', 'Donor Found', 'In Progress', 'Fulfilled', 'Cancelled', 'Rejected'];
+    const status = sanitizeScalarFilter(req.body.status);
 
-    if (!status || !validStatuses.includes(status)) {
+    if (!status || !VALID_REQUEST_STATUSES.includes(status)) {
       return res.status(400).json({
         success: false,
-        message: `Valid status required: ${validStatuses.join(', ')}`
+        message: `Valid status required: ${VALID_REQUEST_STATUSES.join(', ')}`
       });
     }
 
@@ -362,7 +405,6 @@ exports.updateRequestStatus = async (req, res, next) => {
     const isOwner = request.requesterId.toString() === req.user._id.toString();
     const isAdmin = req.user.role === 'admin';
 
-    // Users can update their own progress/cancel; Admin can approve/reject
     if (!isOwner && !isAdmin) {
       return res.status(403).json({
         success: false,
@@ -370,17 +412,30 @@ exports.updateRequestStatus = async (req, res, next) => {
       });
     }
 
-    if (['Approved', 'Rejected'].includes(status) && !isAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden. Only administrators can approve or reject blood requests.'
-      });
+    if (!isAdmin) {
+      if (['Approved', 'Rejected'].includes(status)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. Only administrators can approve or reject blood requests.'
+        });
+      }
+      if (CLOSED_REQUEST_STATUSES.includes(request.status)) {
+        return res.status(400).json({
+          success: false,
+          message: `${request.status} blood requests cannot be reopened or changed.`
+        });
+      }
+      if (request.status === 'Pending' && status !== 'Cancelled') {
+        return res.status(403).json({
+          success: false,
+          message: 'Pending requests can only be cancelled until approved by an administrator.'
+        });
+      }
     }
 
     request.status = status;
     await request.save();
 
-    // Notify requester
     await Notification.create({
       recipientId: request.requesterId,
       title: `Blood Request Status: ${status}`,
@@ -424,6 +479,13 @@ exports.cancelMyRequest = async (req, res, next) => {
       });
     }
 
+    if (CLOSED_REQUEST_STATUSES.includes(request.status) && !isAdmin) {
+      return res.status(400).json({
+        success: false,
+        message: `${request.status} blood requests cannot be cancelled.`
+      });
+    }
+
     request.status = 'Cancelled';
     await request.save();
 
@@ -435,4 +497,3 @@ exports.cancelMyRequest = async (req, res, next) => {
     next(error);
   }
 };
-

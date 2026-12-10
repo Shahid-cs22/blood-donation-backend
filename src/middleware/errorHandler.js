@@ -4,15 +4,21 @@ const errorHandler = (err, req, res, next) => {
 
   console.error(`💥 Error: ${err.message}`, err.stack ? err.stack : '');
 
-  // Mongoose bad ObjectId
+  // Mongoose bad ObjectId or invalid field cast
   if (err.name === 'CastError') {
+    if (err.path && err.path !== '_id') {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid value provided for ${err.path}.`
+      });
+    }
     const message = `Resource not found with id of ${err.value}`;
     return res.status(404).json({ success: false, message });
   }
 
   // Mongoose duplicate key (code 11000)
   if (err.code === 11000) {
-    const field = Object.keys(err.keyValue)[0];
+    const field = err.keyValue ? Object.keys(err.keyValue)[0] : 'field';
     const message = `Duplicate value entered for ${field}. That value is already registered.`;
     return res.status(400).json({ success: false, message });
   }

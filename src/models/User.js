@@ -61,6 +61,10 @@ const userSchema = new mongoose.Schema(
     termsAgreed: {
       type: Boolean,
       default: true
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0
     }
   },
   {

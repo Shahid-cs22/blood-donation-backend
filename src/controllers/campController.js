@@ -3,6 +3,25 @@ const CampRegistration = require('../models/CampRegistration');
 const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
+const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
+
+const CAMP_EDITABLE_FIELDS = [
+  'campName',
+  'description',
+  'bannerImage',
+  'date',
+  'startTime',
+  'endTime',
+  'venue',
+  'address',
+  'city',
+  'district',
+  'organizer',
+  'contactPhone',
+  'contactEmail',
+  'registrationLimit',
+  'status'
+];
 
 /**
  * @desc    Get all donation camps
@@ -11,7 +30,9 @@ const { buildCaseInsensitiveRegex } = require('../utils/regex');
  */
 exports.getCamps = async (req, res, next) => {
   try {
-    const { status, city, district, page = 1, limit = 12 } = req.query;
+    const status = sanitizeScalarFilter(req.query.status);
+    const city = sanitizeScalarFilter(req.query.city);
+    const district = sanitizeScalarFilter(req.query.district);
 
     const query = {};
     if (status && status !== 'All') {
@@ -23,9 +44,10 @@ exports.getCamps = async (req, res, next) => {
     if (city) query.city = { $regex: buildCaseInsensitiveRegex(city) };
     if (district) query.district = { $regex: buildCaseInsensitiveRegex(district) };
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 12;
-    const skip = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, skip } = parsePagination(req.query.page, req.query.limit, {
+      defaultLimit: 12,
+      maxLimit: 100
+    });
 
     const total = await DonationCamp.countDocuments(query);
     const camps = await DonationCamp.find(query)
@@ -48,7 +70,7 @@ exports.getCamps = async (req, res, next) => {
 /**
  * @desc    Get donation camp by ID
  * @route   GET /api/camps/:id
- * @access  Public
+ * @access  Public (Optional Auth)
  */
 exports.getCampById = async (req, res, next) => {
   try {
@@ -102,14 +124,6 @@ exports.registerForCamp = async (req, res, next) => {
       });
     }
 
-    if (camp.registeredCount >= camp.registrationLimit) {
-      return res.status(400).json({
-        success: false,
-        message: 'Registration full! This camp has reached its capacity limit.'
-      });
-    }
-
-    // Check existing registration
     const existing = await CampRegistration.findOne({
       campId: camp._id,
       userId: req.user._id
@@ -122,41 +136,69 @@ exports.registerForCamp = async (req, res, next) => {
       });
     }
 
-    const donor = await Donor.findOne({ userId: req.user._id });
-
-    if (existing) {
-      existing.status = 'Registered';
-      await existing.save();
-    } else {
-      await CampRegistration.create({
-        campId: camp._id,
-        userId: req.user._id,
-        donorId: donor ? donor._id : null,
-        participantName: req.user.name,
-        participantEmail: req.user.email,
-        participantPhone: req.user.mobileNumber,
-        bloodGroup: donor ? donor.bloodGroup : '',
-        status: 'Registered'
+    if (existing && existing.status === 'Attended') {
+      return res.status(400).json({
+        success: false,
+        message: 'You have already attended this donation camp.'
       });
     }
 
-    // Increment registered count
-    camp.registeredCount += 1;
-    await camp.save();
+    // Atomically claim capacity slot before creating/activating registration
+    const updatedCamp = await DonationCamp.findOneAndUpdate(
+      {
+        _id: camp._id,
+        status: { $nin: ['Completed', 'Cancelled'] },
+        $expr: { $lt: ['$registeredCount', '$registrationLimit'] }
+      },
+      { $inc: { registeredCount: 1 } },
+      { new: true }
+    );
 
-    // In-App Notification
+    if (!updatedCamp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Registration full! This camp has reached its capacity limit.'
+      });
+    }
+
+    const donor = await Donor.findOne({ userId: req.user._id });
+
+    try {
+      if (existing) {
+        existing.status = 'Registered';
+        await existing.save();
+      } else {
+        await CampRegistration.create({
+          campId: camp._id,
+          userId: req.user._id,
+          donorId: donor ? donor._id : null,
+          participantName: req.user.name,
+          participantEmail: req.user.email,
+          participantPhone: req.user.mobileNumber,
+          bloodGroup: donor ? donor.bloodGroup : '',
+          status: 'Registered'
+        });
+      }
+    } catch (regErr) {
+      await DonationCamp.findOneAndUpdate(
+        { _id: camp._id, registeredCount: { $gt: 0 } },
+        { $inc: { registeredCount: -1 } }
+      );
+      throw regErr;
+    }
+
     await Notification.create({
       recipientId: req.user._id,
       title: 'Camp Registration Confirmed',
-      message: `You are successfully registered for "${camp.campName}" on ${new Date(camp.date).toLocaleDateString()} at ${camp.venue}.`,
+      message: `You are successfully registered for "${updatedCamp.campName}" on ${new Date(updatedCamp.date).toLocaleDateString()} at ${updatedCamp.venue}.`,
       type: 'camp',
       link: '/dashboard'
     });
 
     res.status(200).json({
       success: true,
-      message: `Successfully registered for ${camp.campName}!`,
-      camp
+      message: `Successfully registered for ${updatedCamp.campName}!`,
+      camp: updatedCamp
     });
   } catch (error) {
     next(error);
@@ -170,11 +212,23 @@ exports.registerForCamp = async (req, res, next) => {
  */
 exports.cancelCampRegistration = async (req, res, next) => {
   try {
-    const registration = await CampRegistration.findOne({
-      campId: req.params.id,
-      userId: req.user._id,
-      status: 'Registered'
-    });
+    const camp = await DonationCamp.findById(req.params.id);
+    if (camp && ['Completed', 'Cancelled'].includes(camp.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Registrations cannot be cancelled for a ${camp.status.toLowerCase()} camp.`
+      });
+    }
+
+    const registration = await CampRegistration.findOneAndUpdate(
+      {
+        campId: req.params.id,
+        userId: req.user._id,
+        status: 'Registered'
+      },
+      { status: 'Cancelled' },
+      { new: true }
+    );
 
     if (!registration) {
       return res.status(404).json({
@@ -183,13 +237,10 @@ exports.cancelCampRegistration = async (req, res, next) => {
       });
     }
 
-    registration.status = 'Cancelled';
-    await registration.save();
-
-    // Decrement registered count
-    await DonationCamp.findByIdAndUpdate(req.params.id, {
-      $inc: { registeredCount: -1 }
-    });
+    await DonationCamp.findOneAndUpdate(
+      { _id: req.params.id, registeredCount: { $gt: 0 } },
+      { $inc: { registeredCount: -1 } }
+    );
 
     res.status(200).json({
       success: true,
@@ -229,7 +280,10 @@ exports.getMyCampRegistrations = async (req, res, next) => {
  */
 exports.createCamp = async (req, res, next) => {
   try {
-    const payload = { ...req.body };
+    const payload = {};
+    for (const key of CAMP_EDITABLE_FIELDS) {
+      if (req.body[key] !== undefined) payload[key] = req.body[key];
+    }
     if (!payload.district || !String(payload.district).trim()) {
       payload.district = payload.city ? String(payload.city).trim() : '';
     }
@@ -254,7 +308,12 @@ exports.createCamp = async (req, res, next) => {
  */
 exports.updateCamp = async (req, res, next) => {
   try {
-    const camp = await DonationCamp.findByIdAndUpdate(req.params.id, req.body, {
+    const updates = {};
+    for (const key of CAMP_EDITABLE_FIELDS) {
+      if (req.body[key] !== undefined) updates[key] = req.body[key];
+    }
+
+    const camp = await DonationCamp.findByIdAndUpdate(req.params.id, updates, {
       new: true,
       runValidators: true
     });
@@ -291,4 +350,3 @@ exports.deleteCamp = async (req, res, next) => {
     next(error);
   }
 };
-

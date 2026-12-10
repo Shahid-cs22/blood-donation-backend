@@ -478,11 +478,12 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
     <p>If you are able and eligible to donate, you could save a life today!</p>
   `;
 
+  const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',')[0].trim() : 'http://localhost:5173';
   const html = getHtmlTemplate({
     title,
     bodyHtml,
     ctaText: 'View Request Details',
-    ctaUrl: `${process.env.CLIENT_URL || 'http://localhost:5173'}/requests`
+    ctaUrl: `${clientUrl}/requests`
   });
 
   const result = await sendEmail({
@@ -529,7 +530,18 @@ const sendContactInquiryEmail = async ({ name, email, phone, subject, message })
 
   const html = getHtmlTemplate({ title, bodyHtml });
 
-  const recipient = process.env.ADMIN_EMAIL || 'moh.shahid2004@gmail.com';
+  const recipient =
+    process.env.ADMIN_EMAIL ||
+    process.env.ADMIN_INITIAL_EMAIL ||
+    process.env.EMAIL_USER ||
+    parseSenderIdentity(getFromAddress())?.email;
+  if (!recipient) {
+    return {
+      success: false,
+      delivered: false,
+      error: 'Admin contact recipient email is not configured.'
+    };
+  }
   const result = await sendEmail({
     to: recipient,
     subject: `[Blood Hero Contact] ${plainSubject} from ${name}`,

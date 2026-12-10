@@ -7,8 +7,10 @@ const { sendOtpEmail } = require('../services/emailService');
 const { getJwtSecret } = require('../config/security');
 
 // Generate JWT Helper
-const generateToken = (id) => {
-  return jwt.sign({ id }, getJwtSecret(), {
+const generateToken = (userOrId) => {
+  const id = userOrId?._id || userOrId;
+  const tokenVersion = typeof userOrId?.tokenVersion === 'number' ? userOrId.tokenVersion : 0;
+  return jwt.sign({ id, v: tokenVersion }, getJwtSecret(), {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d'
   });
 };
@@ -160,10 +162,17 @@ exports.register = async (req, res, next) => {
   try {
     const { name, email, mobileNumber, password, dateOfBirth, gender, location, termsAgreed } = req.body;
 
-    if (!name || !email || !mobileNumber || !password) {
+    if (!name || !email || !mobileNumber || !password || !String(password).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Please provide full name, email, mobile number, and password.'
+      });
+    }
+
+    if (termsAgreed === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'You must agree to the terms and conditions to register.'
       });
     }
 
@@ -183,6 +192,14 @@ exports.register = async (req, res, next) => {
         return res.status(400).json({
           success: false,
           message: 'An account with this email address already exists. Please log in.'
+        });
+      }
+
+      const linkedDonorExists = await Donor.exists({ userId: existingUser._id });
+      if (linkedDonorExists) {
+        return res.status(400).json({
+          success: false,
+          message: 'A donor account with this email already exists. Use Forgot Password or Verify Email to activate access.'
         });
       }
 
@@ -290,7 +307,7 @@ exports.verifyEmail = async (req, res, next) => {
     );
 
     // Generate JWT
-    const token = generateToken(user._id);
+    const token = generateToken(user);
 
     // Set cookie
     res.cookie('token', token, getAuthCookieOptions());
@@ -365,7 +382,7 @@ exports.login = async (req, res, next) => {
     }
 
     // Generate JWT
-    const token = generateToken(user._id);
+    const token = generateToken(user);
 
     res.cookie('token', token, getAuthCookieOptions());
 
@@ -511,10 +528,10 @@ exports.resetPassword = async (req, res, next) => {
       });
     }
 
-    if (newPassword.length < 6) {
+    if (String(newPassword).trim().length < 6) {
       return res.status(400).json({
         success: false,
-        message: 'New password must be at least 6 characters.'
+        message: 'New password must be at least 6 non-space characters.'
       });
     }
 
@@ -543,8 +560,9 @@ exports.resetPassword = async (req, res, next) => {
       });
     }
 
-    // Update password (pre-save hook hashes with bcrypt) and confirm email ownership
+    // Update password (pre-save hook hashes with bcrypt), bump tokenVersion, and confirm email ownership
     user.password = newPassword;
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
     if (!user.isEmailVerified) {
       user.isEmailVerified = true;
     }
@@ -584,7 +602,10 @@ exports.getMe = async (req, res, next) => {
  * @route   POST /api/auth/logout
  * @access  Private
  */
-exports.logout = (req, res) => {
+exports.logout = async (req, res) => {
+  if (req.user?._id) {
+    await User.updateOne({ _id: req.user._id }, { $inc: { tokenVersion: 1 } }).catch(() => {});
+  }
   res.clearCookie('token', getAuthCookieOptions({ includeMaxAge: false }));
   res.status(200).json({
     success: true,
