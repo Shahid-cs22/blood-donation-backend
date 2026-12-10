@@ -12,6 +12,19 @@ const generateToken = (id) => {
   });
 };
 
+const getAuthCookieOptions = ({ includeMaxAge = true } = {}) => {
+  const isProd = process.env.NODE_ENV === 'production';
+  const options = {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax'
+  };
+  if (includeMaxAge) {
+    options.maxAge = 7 * 24 * 60 * 60 * 1000;
+  }
+  return options;
+};
+
 const OTP_EXPIRY_MS = 10 * 60 * 1000;
 const VALID_OTP_PURPOSES = ['VERIFY_EMAIL', 'LOGIN_2FA', 'RESET_PASSWORD'];
 
@@ -247,11 +260,7 @@ exports.verifyEmail = async (req, res, next) => {
     const token = generateToken(user._id);
 
     // Set cookie
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
-    });
+    res.cookie('token', token, getAuthCookieOptions());
 
     const donorProfile = await Donor.findOne({ userId: user._id });
 
@@ -325,11 +334,7 @@ exports.login = async (req, res, next) => {
     // Generate JWT
     const token = generateToken(user._id);
 
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
+    res.cookie('token', token, getAuthCookieOptions());
 
     const donorProfile = await Donor.findOne({ userId: user._id });
 
@@ -549,7 +554,7 @@ exports.getMe = async (req, res, next) => {
  * @access  Private
  */
 exports.logout = (req, res) => {
-  res.clearCookie('token');
+  res.clearCookie('token', getAuthCookieOptions({ includeMaxAge: false }));
   res.status(200).json({
     success: true,
     message: 'Logged out successfully.'
@@ -557,6 +562,7 @@ exports.logout = (req, res) => {
 };
 
 exports.generate6DigitOtp = generate6DigitOtp;
+exports.getAuthCookieOptions = getAuthCookieOptions;
 exports.OTP_EXPIRY_MS = OTP_EXPIRY_MS;
 exports.VALID_OTP_PURPOSES = VALID_OTP_PURPOSES;
 

@@ -19,6 +19,7 @@ const OTP = require('../src/models/OTP');
 const { escapeRegex, buildCaseInsensitiveRegex } = require('../src/utils/regex');
 const {
   generate6DigitOtp,
+  getAuthCookieOptions,
   OTP_EXPIRY_MS,
   register,
   verifyEmail,
@@ -777,6 +778,34 @@ test('Safe regex escaping & controller role/cleanup guards', async () => {
     BloodRequest.findById = orig.requestFindById;
     DonationCamp.findByIdAndDelete = orig.campFindByIdAndDelete;
     CampRegistration.deleteMany = orig.campRegDeleteMany;
+  }
+});
+
+test('Auth cookie options - uses sameSite none + secure in production', () => {
+  const prevEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = 'production';
+    assert.deepStrictEqual(getAuthCookieOptions(), {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      maxAge: 7 * 24 * 60 * 60 * 1000
+    });
+    assert.deepStrictEqual(getAuthCookieOptions({ includeMaxAge: false }), {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none'
+    });
+
+    process.env.NODE_ENV = 'development';
+    assert.deepStrictEqual(getAuthCookieOptions({ includeMaxAge: false }), {
+      httpOnly: true,
+      secure: false,
+      sameSite: 'lax'
+    });
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
   }
 });
 
