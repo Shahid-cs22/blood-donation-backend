@@ -1096,3 +1096,34 @@ test('Urgent blood alert unwraps Mongoose documents before escaping HTML', async
   }
 });
 
+test('Email service - suppresses outbound calls when SUPPRESS_OUTBOUND_EMAIL=true', async () => {
+  const prevSuppress = process.env.SUPPRESS_OUTBOUND_EMAIL;
+  const prevBrevo = process.env.BREVO_API_KEY;
+  const prevFrom = process.env.EMAIL_FROM;
+  const prevFetch = global.fetch;
+  let networkCalled = false;
+
+  try {
+    process.env.SUPPRESS_OUTBOUND_EMAIL = 'true';
+    process.env.BREVO_API_KEY = 'brevo-test-key';
+    process.env.EMAIL_FROM = '"Blood Hero" <sender@example.com>';
+    global.fetch = async () => {
+      networkCalled = true;
+      return { ok: true, status: 200, json: async () => ({ messageId: 'unexpected' }) };
+    };
+
+    const result = await sendEmail({ to: 'fake@example.com', subject: 'OTP', html: '<p>123456</p>' });
+    assert.strictEqual(networkCalled, false);
+    assert.strictEqual(result.delivered, false);
+    assert.strictEqual(result.skipped, true);
+  } finally {
+    if (prevSuppress === undefined) delete process.env.SUPPRESS_OUTBOUND_EMAIL;
+    else process.env.SUPPRESS_OUTBOUND_EMAIL = prevSuppress;
+    if (prevBrevo === undefined) delete process.env.BREVO_API_KEY;
+    else process.env.BREVO_API_KEY = prevBrevo;
+    if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = prevFrom;
+    global.fetch = prevFetch;
+  }
+});
+

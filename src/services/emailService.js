@@ -302,6 +302,15 @@ const sendViaSmtp = async ({ to, subject, html }, transportOverride = null) => {
  * and fall back to Nodemailer SMTP when configured.
  */
 const sendEmail = async ({ to, subject, html }, options = {}) => {
+  if (process.env.SUPPRESS_OUTBOUND_EMAIL === 'true') {
+    return {
+      success: false,
+      delivered: false,
+      skipped: true,
+      error: 'Outbound email suppressed for E2E testing.'
+    };
+  }
+
   subject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
   const pipeline = [];
   if (isEmailApiConfigured()) {
