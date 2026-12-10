@@ -6,7 +6,12 @@
  */
 
 require('dotenv').config();
-const { verifyEmailConfiguration, sendTestEmail } = require('../services/emailService');
+const {
+  verifyEmailConfiguration,
+  verifySmtpHandshake,
+  isSmtpConfigured,
+  sendTestEmail
+} = require('../services/emailService');
 
 async function runTest() {
   console.log('\n🔍 [Blood Hero] Testing email transport configuration');
@@ -19,6 +24,19 @@ async function runTest() {
     );
     process.exitCode = 1;
     return;
+  }
+
+  if (isSmtpConfigured()) {
+    const smtpCheck = await verifySmtpHandshake();
+    if (smtpCheck.ok) {
+      console.log(`✅ [SMTP Handshake] Connected to ${smtpCheck.host}:${smtpCheck.port} (secure=${smtpCheck.secure}).`);
+    } else {
+      console.error(`⚠️ [SMTP Handshake] Failed for ${smtpCheck.host}:${smtpCheck.port}: ${smtpCheck.error}`);
+      if ((config.transports || []).length === 1) {
+        process.exitCode = 1;
+        return;
+      }
+    }
   }
 
   const targetEmail = process.argv[2];

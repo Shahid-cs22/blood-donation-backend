@@ -9,13 +9,36 @@ const getWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || '').trim();
 const getWebhookSecret = () => (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
 const getFromAddress = () => (process.env.EMAIL_FROM || '').trim();
 
-const getSmtpConfig = () => ({
-  host: (process.env.EMAIL_HOST || '').trim(),
-  port: Number(process.env.EMAIL_PORT || 587),
-  secure: process.env.EMAIL_SECURE === 'true',
-  user: (process.env.EMAIL_USER || '').trim(),
-  pass: (process.env.EMAIL_PASS || '').trim()
-});
+const getSmtpConfig = () => {
+  const port = Number(process.env.EMAIL_PORT) || 587;
+  const rawSecure = process.env.EMAIL_SECURE;
+  const secure =
+    rawSecure !== undefined && String(rawSecure).trim() !== ''
+      ? String(rawSecure).trim().toLowerCase() === 'true'
+      : port === 465;
+
+  return {
+    host: (process.env.EMAIL_HOST || '').trim(),
+    port,
+    secure,
+    user: (process.env.EMAIL_USER || '').trim(),
+    pass: (process.env.EMAIL_PASS || '').replace(/\s+/g, '')
+  };
+};
+
+const createSmtpTransporter = (transportOverride = null) => {
+  if (transportOverride) return transportOverride;
+  const cfg = getSmtpConfig();
+  return nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    auth: { user: cfg.user, pass: cfg.pass },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000
+  });
+};
 
 const parseSenderIdentity = (rawSender) => {
   const value = String(rawSender || '').trim();
@@ -202,21 +225,35 @@ const sendViaWebhook = async ({ to, subject, html }) => {
   }
 };
 
+/** Verify live SMTP TCP/TLS handshake and authentication. */
+const verifySmtpHandshake = async (transportOverride = null) => {
+  if (!isSmtpConfigured()) {
+    return {
+      ok: false,
+      error: 'SMTP credentials (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured.'
+    };
+  }
+
+  const cfg = getSmtpConfig();
+  try {
+    const transporter = createSmtpTransporter(transportOverride);
+    await transporter.verify();
+    return { ok: true, host: cfg.host, port: cfg.port, secure: cfg.secure };
+  } catch (err) {
+    return {
+      ok: false,
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      error: err.message || 'SMTP handshake failed.'
+    };
+  }
+};
+
 /** Send one email through Nodemailer SMTP fallback. */
 const sendViaSmtp = async ({ to, subject, html }, transportOverride = null) => {
   try {
-    const cfg = getSmtpConfig();
-    const transporter =
-      transportOverride ||
-      nodemailer.createTransport({
-        host: cfg.host,
-        port: cfg.port,
-        secure: cfg.secure,
-        auth: { user: cfg.user, pass: cfg.pass },
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000
-      });
+    const transporter = createSmtpTransporter(transportOverride);
 
     const info = await transporter.sendMail({
       from: getSmtpFromAddress(),
@@ -582,6 +619,8 @@ module.exports = {
   sendDonorContactRequestEmail,
   sendTestEmail,
   verifyEmailConfiguration,
+  verifySmtpHandshake,
+  getSmtpConfig,
   getConfiguredTransports,
   isEmailApiConfigured,
   isBrevoConfigured,

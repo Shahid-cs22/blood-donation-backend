@@ -6,6 +6,8 @@ const {
   isBrevoConfigured,
   isWebhookConfigured,
   isSmtpConfigured,
+  getSmtpConfig,
+  verifySmtpHandshake,
   verifyEmailConfiguration,
   sendEmail
 } = require('../src/services/emailService');
@@ -806,6 +808,46 @@ test('Auth cookie options - uses sameSite none + secure in production', () => {
   } finally {
     if (prevEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = prevEnv;
+  }
+});
+
+test('SMTP config & handshake verification - strips App Password spaces and auto-detects port 465 TLS', async () => {
+  const keys = ['EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_SECURE', 'EMAIL_USER', 'EMAIL_PASS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+
+  try {
+    process.env.EMAIL_HOST = 'smtp.gmail.com';
+    process.env.EMAIL_PORT = '465';
+    delete process.env.EMAIL_SECURE;
+    process.env.EMAIL_USER = 'sender@gmail.com';
+    process.env.EMAIL_PASS = 'abcd efgh ijkl mnop';
+
+    const cfg465 = getSmtpConfig();
+    assert.strictEqual(cfg465.port, 465);
+    assert.strictEqual(cfg465.secure, true);
+    assert.strictEqual(cfg465.pass, 'abcdefghijklmnop');
+
+    process.env.EMAIL_PORT = '587';
+    const cfg587 = getSmtpConfig();
+    assert.strictEqual(cfg587.port, 587);
+    assert.strictEqual(cfg587.secure, false);
+
+    const okHandshake = await verifySmtpHandshake({ verify: async () => true });
+    assert.strictEqual(okHandshake.ok, true);
+    assert.strictEqual(okHandshake.port, 587);
+
+    const failHandshake = await verifySmtpHandshake({
+      verify: async () => {
+        throw new Error('Connection timeout');
+      }
+    });
+    assert.strictEqual(failHandshake.ok, false);
+    assert.strictEqual(failHandshake.error, 'Connection timeout');
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
   }
 });
 
