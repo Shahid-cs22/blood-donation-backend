@@ -918,9 +918,15 @@ test('JWT secret and credentialed CORS fail closed for unsafe configuration', ()
   assert.throws(() => getJwtSecret({ JWT_SECRET: 'short' }), /32 characters/);
   assert.throws(() => getJwtSecret({ JWT_SECRET: 'REPLACE_WITH_A_RANDOM_SECRET_OF_AT_LEAST_32_CHARACTERS' }), /randomly generated/);
   const env = { NODE_ENV: 'production', CLIENT_URL: 'https://bloodhero.example,https://app.example/path' };
-  assert.deepStrictEqual([...getAllowedOrigins(env)].sort(), ['https://app.example', 'https://bloodhero.example']);
+  assert.deepStrictEqual([...getAllowedOrigins(env)].sort(), [
+    'https://app.example',
+    'https://bloodhero-nagercoil.vercel.app',
+    'https://bloodhero.example'
+  ]);
   assert.strictEqual(isOriginAllowed('https://bloodhero.example', env), true);
   assert.strictEqual(isOriginAllowed('https://attacker.vercel.app', env), false);
+  assert.strictEqual(isOriginAllowed('https://bloodhero-nagercoil.vercel.app', { NODE_ENV: 'production' }), true);
+  assert.strictEqual(isOriginAllowed('https://attacker.vercel.app', { NODE_ENV: 'production' }), false);
   assert.strictEqual(isOriginAllowed(undefined, env), true);
 });
 

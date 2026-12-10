@@ -100,30 +100,30 @@
 
 ## 📧 Email Configuration
 
-Blood Hero sends OTP verification codes, urgent blood alerts, donor contact requests, and contact inquiries over HTTPS so it works on Render Free (where outbound SMTP ports are blocked), with automatic local SMTP fallback.
+Blood Hero sends OTP verification codes, urgent blood alerts, donor contact requests, and contact inquiries through HTTPS APIs/webhooks. Render Free blocks outbound SMTP ports, so SMTP is suitable for local development only.
 
 Supported delivery options (in priority order):
-1. **Brevo HTTPS API (Recommended for Gmail senders on Render Free)**:
-   - Verify your Gmail address under **Brevo → Senders & IP → Add a Sender** (no custom domain required, 300 free emails/day).
-   - Set `BREVO_API_KEY` and `EMAIL_FROM="Blood Hero, Nagercoil" <your_gmail@gmail.com>` in **Render → Environment** and set `NODE_ENV=production`.
-2. **Google Apps Script Gmail Webhook (100% free via your own Gmail account)**:
-   - In Google Apps Script (`script.google.com` signed in with your Gmail), deploy a Web App (`Execute as: Me`, `Who has access: Anyone`) using:
-     ```javascript
-     function doPost(e) {
-       var data = JSON.parse(e.postData.contents);
-       var expectedSecret = 'CHANGE_TO_MATCH_EMAIL_WEBHOOK_SECRET';
-       if (expectedSecret && data.secret !== expectedSecret) {
-         return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Unauthorized' }))
-           .setMimeType(ContentService.MimeType.JSON);
-       }
-       MailApp.sendEmail({ to: data.to, subject: data.subject, htmlBody: data.html });
-       return ContentService.createTextOutput(JSON.stringify({ ok: true }))
-         .setMimeType(ContentService.MimeType.JSON);
-     }
-     ```
-   - Set `EMAIL_WEBHOOK_URL` and `EMAIL_WEBHOOK_SECRET` in Render Environment.
-3. **Resend HTTPS API**: Set `RESEND_API_KEY` + a verified custom-domain `EMAIL_FROM`.
-4. **Nodemailer SMTP Fallback (Local dev)**: Set `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, and `EMAIL_PASS` in local `backend/.env`. Port `465` uses implicit TLS; port `587` (and other non-465 ports) requires STARTTLS. `EMAIL_SECURE` may be omitted or must match this setting. Gmail app-password spaces are removed automatically; other SMTP passwords are preserved.
+1. **Resend HTTPS API**: Set `RESEND_API_KEY` and `EMAIL_FROM="Blood Hero <no-reply@your-verified-domain.com>"`. Resend requires a domain you own and have verified. A public Gmail sender such as `you@gmail.com` is not a verified sending domain and is rejected.
+2. **Google Apps Script Gmail webhook (no custom domain needed)**:
+   - Open `backend/scripts/gmail-email-webhook.gs` in Google Apps Script while signed into the Gmail account that should send the mail.
+   - In **Project Settings → Script properties**, set `EMAIL_WEBHOOK_SECRET` to a new random secret. Do not put it in the script source.
+   - Deploy as a **Web app**, execute as your account, and allow access to anyone. The endpoint is publicly reachable, but rejects requests without the shared secret.
+   - Copy the deployed `/exec` URL. In Render → backend → Environment, set `EMAIL_WEBHOOK_URL` to that URL and `EMAIL_WEBHOOK_SECRET` to the same secret, then save and deploy.
+   - Messages are sent from the Google account that deployed the script. Keep the secret private and rotate it in both places if exposed. Google account and Apps Script quotas apply.
+3. **Brevo HTTPS API**: Set `BREVO_API_KEY` and a sender/domain accepted by your Brevo account. Do not use a free Gmail address as a production sender; authenticate a domain for reliable delivery.
+4. **Nodemailer SMTP fallback (local development)**: Set `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, and `EMAIL_PASS` in local `backend/.env`. Port `465` uses implicit TLS; port `587` requires STARTTLS. `EMAIL_SECURE` may be omitted or must match. Gmail app-password spaces are removed automatically; other SMTP passwords are preserved.
+
+The sender identity is provider-specific: the Apps Script webhook sends as the Google account that deployed it, while Resend and Brevo use `EMAIL_FROM`. A configured API key alone does not prove that the sender is authorized. Check provider logs after sending an admin diagnostic email.
+
+### Render production setup without a sending domain
+
+1. Rotate any credentials that have been pasted into chats or tickets before using them again. Update each dependent service together so MongoDB and the backend remain connected.
+2. In Render, set `NODE_ENV=production`, `ALLOW_DEV_EMAIL_FALLBACK=false`, and `CLIENT_URL` to the deployed frontend origin. Do not copy the local `.env` values for localhost into production.
+3. Deploy `backend/scripts/gmail-email-webhook.gs` as a Google Apps Script Web App that executes as your Google account and allows access to anyone. Store a newly generated `EMAIL_WEBHOOK_SECRET` under **Project Settings → Script properties**.
+4. Set the deployed `/exec` URL as `EMAIL_WEBHOOK_URL` in Render and set `EMAIL_WEBHOOK_SECRET` to the same secret. Save and deploy. The shared secret is required for every webhook request; do not put it in source code.
+5. Request and verify a password-reset code on the deployed site. Confirm delivery in Gmail and check Render logs for provider status without exposing codes or credentials.
+
+On Render Free, do not rely on `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, or `EMAIL_PASS`; outbound SMTP is blocked. SMTP settings are for local development. With the current provider order, a failed Resend or Brevo attempt falls through to the configured webhook.
 
 ### Authentication and OTP Security
 

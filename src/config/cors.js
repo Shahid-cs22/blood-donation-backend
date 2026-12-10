@@ -10,7 +10,8 @@ const getAllowedOrigins = (env = process.env) => {
   const development = env.NODE_ENV === 'development'
     ? ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173']
     : [];
-  return new Set([...configured, ...development]);
+  const productionSite = ['https://bloodhero-nagercoil.vercel.app'];
+  return new Set([...configured, ...productionSite, ...development]);
 };
 
 const isOriginAllowed = (origin, env = process.env) => !origin || getAllowedOrigins(env).has(origin);
