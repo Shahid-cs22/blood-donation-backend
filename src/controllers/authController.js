@@ -139,6 +139,11 @@ const issueAndSendOtp = async (email, purpose = 'VERIFY_EMAIL') => {
   const emailResult = await sendOtpEmail(normalizedEmail, otpCode, purpose);
   const isDelivered = Boolean(emailResult?.delivered);
 
+  // Remove undelivered OTPs in production so provider failures do not trigger 60s retry lockouts
+  if (!isDelivered && !isDevelopmentOtpResponseEnabled()) {
+    await OTP.deleteMany({ email: normalizedEmail, purpose });
+  }
+
   return {
     otpCode,
     isDelivered,

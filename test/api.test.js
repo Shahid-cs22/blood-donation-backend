@@ -1127,3 +1127,58 @@ test('Email service - suppresses outbound calls when SUPPRESS_OUTBOUND_EMAIL=tru
   }
 });
 
+test('OTP delivery failure in production cleans up undelivered record so retries are not locked out', async () => {
+  const keys = [
+    'NODE_ENV',
+    'ALLOW_DEV_EMAIL_FALLBACK',
+    'JWT_SECRET',
+    'RESEND_API_KEY',
+    'BREVO_API_KEY',
+    'EMAIL_WEBHOOK_URL',
+    'EMAIL_HOST',
+    'EMAIL_USER',
+    'EMAIL_PASS'
+  ];
+  const prev = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const origFindOne = OTP.findOne;
+  const origDeleteMany = OTP.deleteMany;
+  const origCreate = OTP.create;
+
+  const deleteCalls = [];
+  let createdCount = 0;
+
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.NODE_ENV = 'production';
+    process.env.ALLOW_DEV_EMAIL_FALLBACK = 'false';
+    process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
+
+    OTP.findOne = async () => null;
+    OTP.deleteMany = async (query) => {
+      deleteCalls.push(query);
+      return { deletedCount: 1 };
+    };
+    OTP.create = async (doc) => {
+      createdCount += 1;
+      return doc;
+    };
+
+    const outcome = await issueAndSendOtp('donor@example.com', 'RESET_PASSWORD');
+    assert.strictEqual(outcome.isDelivered, false);
+    assert.strictEqual(createdCount, 1);
+    assert.strictEqual(deleteCalls.length, 2);
+    assert.deepStrictEqual(deleteCalls[1], {
+      email: 'donor@example.com',
+      purpose: 'RESET_PASSWORD'
+    });
+  } finally {
+    OTP.findOne = origFindOne;
+    OTP.deleteMany = origDeleteMany;
+    OTP.create = origCreate;
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
