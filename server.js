@@ -53,7 +53,7 @@ const allowedOrigins = [
   'http://localhost:5173',
   'http://localhost:3000',
   'http://127.0.0.1:5173',
-  'https://blood-donation-backend-60mr.onrender.com',
+  'https://blood-donation-backend-yfb7.onrender.com',
   ...configuredClientUrls
 ];
 
