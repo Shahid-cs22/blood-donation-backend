@@ -36,6 +36,7 @@ const {
   OTP_EXPIRY_MS,
   register,
   verifyEmail,
+  login,
   resendOtp,
   forgotPassword,
   resetPassword
@@ -1351,6 +1352,59 @@ test('Admin blood request list includes closed statuses on status=All and reject
     BloodRequest.countDocuments = origCount;
     BloodRequest.aggregate = origAggregate;
     BloodRequest.findById = origFindById;
+  }
+});
+
+test('Auth login respects rememberMe=false with session cookie and 12h JWT expiry', async () => {
+  const jwt = require('jsonwebtoken');
+  const prevSecret = process.env.JWT_SECRET;
+  const origUserFindOne = User.findOne;
+  const origDonorFindOne = Donor.findOne;
+  const cookieCalls = [];
+
+  try {
+    process.env.JWT_SECRET = 'a-secure-test-secret-that-is-longer-than-32-chars';
+    const mockUser = {
+      _id: 'u-rem',
+      email: 'donor@example.com',
+      isSuspended: false,
+      isEmailVerified: true,
+      tokenVersion: 0,
+      matchPassword: async () => true
+    };
+    User.findOne = async () => mockUser;
+    Donor.findOne = async () => null;
+
+    const runLogin = async (rememberMe) => {
+      let jsonBody;
+      await login(
+        { body: { email: 'donor@example.com', password: 'secret', rememberMe } },
+        {
+          cookie(name, val, opts) { cookieCalls.push({ name, val, opts }); },
+          status() { return this; },
+          json(payload) { jsonBody = payload; return this; }
+        },
+        (e) => { throw e; }
+      );
+      return jsonBody;
+    };
+
+    const shortRes = await runLogin(false);
+    const longRes = await runLogin(true);
+
+    assert.strictEqual(shortRes.rememberMe, false);
+    assert.strictEqual(cookieCalls[0].opts.maxAge, undefined);
+    assert.strictEqual(longRes.rememberMe, true);
+    assert.ok(cookieCalls[1].opts.maxAge > 0);
+
+    const shortDecoded = jwt.decode(shortRes.token);
+    const longDecoded = jwt.decode(longRes.token);
+    assert.ok(shortDecoded.exp < longDecoded.exp);
+  } finally {
+    User.findOne = origUserFindOne;
+    Donor.findOne = origDonorFindOne;
+    if (prevSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = prevSecret;
   }
 });
 

@@ -7,11 +7,11 @@ const { sendOtpEmail } = require('../services/emailService');
 const { getJwtSecret } = require('../config/security');
 
 // Generate JWT Helper
-const generateToken = (userOrId) => {
+const generateToken = (userOrId, { expiresIn } = {}) => {
   const id = userOrId?._id || userOrId;
   const tokenVersion = typeof userOrId?.tokenVersion === 'number' ? userOrId.tokenVersion : 0;
   return jwt.sign({ id, v: tokenVersion }, getJwtSecret(), {
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+    expiresIn: expiresIn || process.env.JWT_EXPIRES_IN || '7d'
   });
 };
 
@@ -333,7 +333,7 @@ exports.verifyEmail = async (req, res, next) => {
  */
 exports.login = async (req, res, next) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, rememberMe = true } = req.body;
 
     if (!email || !password) {
       return res.status(400).json({
@@ -381,16 +381,20 @@ exports.login = async (req, res, next) => {
       });
     }
 
+    const rememberSession = rememberMe !== false;
     // Generate JWT
-    const token = generateToken(user);
+    const token = generateToken(user, {
+      expiresIn: rememberSession ? (process.env.JWT_EXPIRES_IN || '7d') : '12h'
+    });
 
-    res.cookie('token', token, getAuthCookieOptions());
+    res.cookie('token', token, getAuthCookieOptions({ includeMaxAge: rememberSession }));
 
     const donorProfile = await Donor.findOne({ userId: user._id });
 
     res.status(200).json({
       success: true,
       message: 'Login successful!',
+      rememberMe: rememberSession,
       token,
       user,
       donorProfile
