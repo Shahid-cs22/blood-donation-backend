@@ -62,18 +62,21 @@ exports.createContactRequest = async (req, res, next) => {
 
       // Notify Donor by email if valid email exists (non-blocking)
       if (donor.email && donor.email.includes('@')) {
-        sendDonorContactRequestEmail({
-          toEmail: donor.email,
-          donorName: donor.name,
-          isDirectoryDonor: false,
-          patientName,
-          bloodGroupRequired,
-          hospitalName,
-          urgency,
-          message,
-          requesterName: req.user.name,
-          requesterPhone: req.user.mobileNumber
-        }).catch((err) => console.error('Donor contact email error:', err.message));
+        sendDonorContactRequestEmail(
+          {
+            toEmail: donor.email,
+            donorName: donor.name,
+            isDirectoryDonor: false,
+            patientName,
+            bloodGroupRequired,
+            hospitalName,
+            urgency,
+            message,
+            requesterName: req.user.name,
+            requesterPhone: req.user.mobileNumber
+          },
+          { clientUrl: req.get?.('origin') || req.headers?.origin }
+        ).catch((err) => console.error('Donor contact email error:', err.message));
       }
     } else {
       // Directory donor without a linked user account: notify admin coordinators
@@ -94,21 +97,25 @@ exports.createContactRequest = async (req, res, next) => {
       if (adminEmails.length === 0 && process.env.ADMIN_INITIAL_EMAIL) {
         adminEmails.push(process.env.ADMIN_INITIAL_EMAIL);
       }
+      const requestOrigin = req.get?.('origin') || req.headers?.origin;
       adminEmails.forEach((adminEmail) => {
-        sendDonorContactRequestEmail({
-          toEmail: adminEmail,
-          recipientName: 'Admin Coordinator',
-          donorName: donor.name,
-          donorPhone: donor.mobileNumber,
-          isDirectoryDonor: true,
-          patientName,
-          bloodGroupRequired,
-          hospitalName,
-          urgency,
-          message,
-          requesterName: req.user.name,
-          requesterPhone: req.user.mobileNumber
-        }).catch((err) => console.error('Admin directory contact email error:', err.message));
+        sendDonorContactRequestEmail(
+          {
+            toEmail: adminEmail,
+            recipientName: 'Admin Coordinator',
+            donorName: donor.name,
+            donorPhone: donor.mobileNumber,
+            isDirectoryDonor: true,
+            patientName,
+            bloodGroupRequired,
+            hospitalName,
+            urgency,
+            message,
+            requesterName: req.user.name,
+            requesterPhone: req.user.mobileNumber
+          },
+          { clientUrl: requestOrigin }
+        ).catch((err) => console.error('Admin directory contact email error:', err.message));
       });
     }
 

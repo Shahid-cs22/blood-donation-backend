@@ -1,13 +1,55 @@
 const nodemailer = require('nodemailer');
+const { getAllowedOrigins } = require('../config/cors');
 
 const RESEND_API_URL = 'https://api.resend.com/emails';
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const PUBLIC_SITE_FALLBACK = 'https://bloodhero-nagercoil.vercel.app';
 
 const getResendApiKey = () => (process.env.RESEND_API_KEY || '').trim();
 const getBrevoApiKey = () => (process.env.BREVO_API_KEY || '').trim();
 const getWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || '').trim();
 const getWebhookSecret = () => (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
 const getFromAddress = () => (process.env.EMAIL_FROM || '').trim();
+
+const isLocalhostOrigin = (hostname) => {
+  const lower = String(hostname || '').toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '0.0.0.0';
+};
+
+const toPublicOrigin = (candidate) => {
+  if (!candidate || typeof candidate !== 'string') return null;
+  try {
+    const parsed = new URL(candidate.trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    if (isLocalhostOrigin(parsed.hostname)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Resolve the hosted frontend origin for CTA links in outbound emails.
+ * Ignores localhost origins so links clicked from external mail clients always open a live site.
+ */
+const resolvePublicClientUrl = (preferredOrigin = null, env = process.env) => {
+  const explicit = toPublicOrigin(env.PUBLIC_APP_URL) || toPublicOrigin(env.FRONTEND_URL);
+  if (explicit) return explicit;
+
+  const allowedOrigins = getAllowedOrigins(env);
+  const requestOrigin = toPublicOrigin(preferredOrigin);
+  if (requestOrigin && allowedOrigins.has(requestOrigin)) {
+    return requestOrigin;
+  }
+
+  const configuredNonLocal = String(env.CLIENT_URL || '')
+    .split(',')
+    .map((entry) => toPublicOrigin(entry))
+    .find(Boolean);
+  if (configuredNonLocal) return configuredNonLocal;
+
+  return PUBLIC_SITE_FALLBACK;
+};
 
 const getSmtpConfig = () => {
   const rawPort = process.env.EMAIL_PORT;
@@ -460,7 +502,7 @@ const sendOtpEmail = async (email, otp, purpose = 'VERIFY_EMAIL') => {
 /**
  * Send Urgent Blood Request Alert to Matching Donors
  */
-const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
+const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails, options = {}) => {
   const rawRequest =
     requestDetails && typeof requestDetails.toObject === 'function'
       ? requestDetails.toObject()
@@ -480,7 +522,7 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails) => {
     <p>If you are able and eligible to donate, you could save a life today!</p>
   `;
 
-  const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',')[0].trim() : 'http://localhost:5173';
+  const clientUrl = resolvePublicClientUrl(options.clientUrl);
   const html = getHtmlTemplate({
     title,
     bodyHtml,
@@ -586,12 +628,12 @@ const sendDonorContactRequestEmail = async ({
   message,
   requesterName,
   requesterPhone
-}) => {
+}, options = {}) => {
   if (!toEmail || !String(toEmail).includes('@')) {
     return { success: false, skipped: true };
   }
 
-  const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',')[0].trim() : 'http://localhost:5173';
+  const clientUrl = resolvePublicClientUrl(options.clientUrl);
   const title = isDirectoryDonor
     ? `Directory Donor Contact Request (${bloodGroupRequired})`
     : `Blood Contact Request (${bloodGroupRequired})`;
@@ -690,9 +732,7 @@ const sendDonorAnnouncementEmail = async (
     return { success: false, delivered: false, skipped: true, error: 'Invalid recipient email.' };
   }
 
-  const clientUrl = process.env.CLIENT_URL
-    ? process.env.CLIENT_URL.split(',')[0].trim()
-    : 'http://localhost:5173';
+  const clientUrl = resolvePublicClientUrl(options.clientUrl);
   const cleanTitle = String(title || '').replace(/[\r\n]+/g, ' ').trim();
   const safeName = escapeHtml(recipientName || 'Donor');
   const safeTitle = escapeHtml(cleanTitle);
@@ -732,6 +772,7 @@ module.exports = {
   sendDonorContactRequestEmail,
   sendDonorAnnouncementEmail,
   sendTestEmail,
+  resolvePublicClientUrl,
   verifyEmailConfiguration,
   verifySmtpHandshake,
   getSmtpConfig,

@@ -14,7 +14,8 @@ const {
   sendOtpEmail,
   sendUrgentBloodAlert,
   sendContactInquiryEmail,
-  sendDonorAnnouncementEmail
+  sendDonorAnnouncementEmail,
+  resolvePublicClientUrl
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
 const Donor = require('../src/models/Donor');
@@ -1537,6 +1538,77 @@ test('Admin sendAnnouncement resolves linked User email, deduplicates, skips mis
     User.find = origUserFind;
     Notification.insertMany = origNotifInsertMany;
     Announcement.create = origAnnouncementCreate;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('resolvePublicClientUrl skips localhost, blocks spoofed origins, and falls back to hosted Vercel domain', () => {
+  assert.strictEqual(
+    resolvePublicClientUrl(null, { CLIENT_URL: 'http://localhost:5173,https://bloodhero-nagercoil.vercel.app' }),
+    'https://bloodhero-nagercoil.vercel.app'
+  );
+  assert.strictEqual(
+    resolvePublicClientUrl(null, { CLIENT_URL: 'http://localhost:5173' }),
+    'https://bloodhero-nagercoil.vercel.app'
+  );
+  assert.strictEqual(
+    resolvePublicClientUrl(null, {}),
+    'https://bloodhero-nagercoil.vercel.app'
+  );
+  assert.strictEqual(
+    resolvePublicClientUrl('https://evil-phish.example', { CLIENT_URL: 'http://localhost:5173' }),
+    'https://bloodhero-nagercoil.vercel.app'
+  );
+  assert.strictEqual(
+    resolvePublicClientUrl('https://custom-bloodhero.example/path', {
+      CLIENT_URL: 'http://localhost:5173,https://custom-bloodhero.example'
+    }),
+    'https://custom-bloodhero.example'
+  );
+  assert.strictEqual(
+    resolvePublicClientUrl('http://localhost:5173', {
+      PUBLIC_APP_URL: 'https://portal.bloodhero.org/',
+      CLIENT_URL: 'http://localhost:5173'
+    }),
+    'https://portal.bloodhero.org'
+  );
+});
+
+test('sendDonorAnnouncementEmail links CTA button to hosted dashboard even when CLIENT_URL is localhost', async () => {
+  const keys = ['EMAIL_WEBHOOK_URL', 'EMAIL_WEBHOOK_SECRET', 'CLIENT_URL', 'PUBLIC_APP_URL', 'FRONTEND_URL', 'SUPPRESS_OUTBOUND_EMAIL'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const origFetch = global.fetch;
+  let sentBody = null;
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.CLIENT_URL = 'http://localhost:5173';
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'hook_secret_123';
+
+    global.fetch = async (_url, options) => {
+      sentBody = JSON.parse(options.body);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    const result = await sendDonorAnnouncementEmail(
+      {
+        toEmail: 'donor@example.com',
+        recipientName: 'Shahid',
+        title: 'Emergency Camp',
+        message: 'Check dashboard.'
+      },
+      { clientUrl: 'http://localhost:5173' }
+    );
+
+    assert.strictEqual(result.delivered, true);
+    assert.match(sentBody.html, /href="https:\/\/bloodhero-nagercoil\.vercel\.app\/dashboard"/);
+    assert.doesNotMatch(sentBody.html, /localhost:5173/);
+  } finally {
+    global.fetch = origFetch;
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;

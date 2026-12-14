@@ -594,17 +594,21 @@ exports.sendAnnouncement = async (req, res, next) => {
     let failedCount = 0;
     const failures = [];
     const BATCH_SIZE = 5;
+    const requestOrigin = req.get?.('origin') || req.headers?.origin;
 
     for (let i = 0; i < emailTargets.length; i += BATCH_SIZE) {
       const batch = emailTargets.slice(i, i + BATCH_SIZE);
       const results = await Promise.all(
         batch.map(async (target) => {
-          const outcome = await sendDonorAnnouncementEmail({
-            toEmail: target.toEmail,
-            recipientName: target.recipientName,
-            title,
-            message
-          });
+          const outcome = await sendDonorAnnouncementEmail(
+            {
+              toEmail: target.toEmail,
+              recipientName: target.recipientName,
+              title,
+              message
+            },
+            { clientUrl: requestOrigin }
+          );
           return { target, outcome };
         })
       );

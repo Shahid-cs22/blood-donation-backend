@@ -100,6 +100,8 @@ exports.createRequest = async (req, res, next) => {
       notes
     });
 
+    const requestOrigin = req.get?.('origin') || req.headers?.origin;
+
     for (const donor of matchedDonors) {
       try {
         if (donor.userId) {
@@ -113,7 +115,7 @@ exports.createRequest = async (req, res, next) => {
         }
 
         if (donor.email && donor.email.includes('@')) {
-          sendUrgentBloodAlert(donor.email, donor.name, bloodRequest).catch(err => {
+          sendUrgentBloodAlert(donor.email, donor.name, bloodRequest, { clientUrl: requestOrigin }).catch(err => {
             console.error(`Email dispatch error for donor ${donor.email}:`, err.message);
           });
         }
