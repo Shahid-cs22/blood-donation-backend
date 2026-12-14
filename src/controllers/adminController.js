@@ -1,13 +1,39 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Donor = require('../models/Donor');
 const Donation = require('../models/Donation');
 const BloodRequest = require('../models/BloodRequest');
 const DonationCamp = require('../models/DonationCamp');
-const { sendTestEmail } = require('../services/emailService');
+const Notification = require('../models/Notification');
+const Announcement = require('../models/Announcement');
+const { sendTestEmail, sendDonorAnnouncementEmail } = require('../services/emailService');
 const { importDonorsFromPayload } = require('../services/donorImportService');
 const { applyDonorUpdates } = require('./donorController');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
 const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
+
+const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const buildDonorUserEmailMap = async (donors) => {
+  const userIds = Array.from(
+    new Set(donors.map((d) => (d.userId ? String(d.userId) : '')).filter(Boolean))
+  );
+  if (userIds.length === 0) return new Map();
+
+  const users = await User.find({ _id: { $in: userIds } }).select('email').lean();
+  const map = new Map();
+  users.forEach((u) => {
+    if (u.email) map.set(String(u._id), String(u.email).trim().toLowerCase());
+  });
+  return map;
+};
+
+const resolveDonorRegisteredEmail = (donor, userEmailMap) => {
+  const direct = String(donor?.email || '').trim().toLowerCase();
+  if (EMAIL_FORMAT_RE.test(direct)) return direct;
+  const fallback = donor?.userId ? userEmailMap.get(String(donor.userId)) || '' : '';
+  return EMAIL_FORMAT_RE.test(fallback) ? fallback : '';
+};
 
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 const escapeCsvCell = (value) => {
@@ -230,14 +256,21 @@ exports.getDonorsAdmin = async (req, res, next) => {
     const donors = await Donor.find(query)
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(limitNum);
+      .limit(limitNum)
+      .lean();
+
+    const userEmailMap = await buildDonorUserEmailMap(donors);
+    const enrichedDonors = donors.map((d) => ({
+      ...d,
+      registeredEmail: resolveDonorRegisteredEmail(d, userEmailMap)
+    }));
 
     res.status(200).json({
       success: true,
       total,
       page: pageNum,
       pages: Math.ceil(total / limitNum),
-      donors
+      donors: enrichedDonors
     });
   } catch (error) {
     next(error);
@@ -433,6 +466,220 @@ exports.importDonors = async (req, res, next) => {
       success: true,
       message: `Import complete: ${summary.created} created, ${summary.updated} updated, ${summary.skipped} skipped.`,
       summary
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get Recent Admin Announcements
+ * @route   GET /api/admin/announcements
+ * @access  Private (Admin)
+ */
+exports.getAnnouncements = async (req, res, next) => {
+  try {
+    const { limitNum } = parsePagination(1, req.query.limit, { defaultLimit: 20, maxLimit: 50 });
+    const announcements = await Announcement.find()
+      .sort({ createdAt: -1 })
+      .limit(limitNum)
+      .populate('sentBy', 'name email')
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      announcements
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Send Sudden Announcement Email to Selected or All Donors via Registered Gmail
+ * @route   POST /api/admin/announcements
+ * @access  Private (Admin)
+ */
+exports.sendAnnouncement = async (req, res, next) => {
+  try {
+    const title = sanitizeScalarFilter(req.body.title);
+    const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
+    const recipientMode = sanitizeScalarFilter(req.body.recipientMode) || 'all';
+    const bloodGroupFilter = sanitizeScalarFilter(req.body.bloodGroupFilter) || 'All';
+    const onlyAvailable = req.body.onlyAvailable === true;
+
+    if (!title || title.length > 150) {
+      return res.status(400).json({
+        success: false,
+        message: 'Announcement title is required and must be 150 characters or fewer.'
+      });
+    }
+
+    if (!message || message.length > 5000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Announcement message is required and must be 5000 characters or fewer.'
+      });
+    }
+
+    if (!['all', 'specific'].includes(recipientMode)) {
+      return res.status(400).json({
+        success: false,
+        message: 'recipientMode must be all or specific.'
+      });
+    }
+
+    const query = { status: { $ne: 'deactivated' } };
+    if (recipientMode === 'specific') {
+      const rawIds = Array.isArray(req.body.donorIds) ? req.body.donorIds : [];
+      const validIds = Array.from(
+        new Set(rawIds.map((id) => String(id || '').trim()).filter((id) => mongoose.Types.ObjectId.isValid(id)))
+      );
+      if (validIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select at least one donor to send the announcement.'
+        });
+      }
+      query._id = { $in: validIds };
+    } else {
+      if (bloodGroupFilter && bloodGroupFilter !== 'All') {
+        query.bloodGroup = bloodGroupFilter;
+      }
+      if (onlyAvailable) {
+        query.isAvailable = true;
+      }
+    }
+
+    const donors = await Donor.find(query)
+      .select('name email userId bloodGroup')
+      .lean();
+
+    if (donors.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'No matching donors were found for this announcement.'
+      });
+    }
+
+    const userEmailMap = await buildDonorUserEmailMap(donors);
+    const emailTargetMap = new Map();
+    const linkedUserIds = new Set();
+    let skippedNoEmailCount = 0;
+
+    donors.forEach((donor) => {
+      if (donor.userId) linkedUserIds.add(String(donor.userId));
+      const targetEmail = resolveDonorRegisteredEmail(donor, userEmailMap);
+      if (!targetEmail) {
+        skippedNoEmailCount += 1;
+        return;
+      }
+      if (!emailTargetMap.has(targetEmail)) {
+        emailTargetMap.set(targetEmail, {
+          toEmail: targetEmail,
+          recipientName: donor.name || 'Donor'
+        });
+      }
+    });
+
+    const emailTargets = Array.from(emailTargetMap.values());
+    if (emailTargets.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'None of the selected donors have a registered email address on file.'
+      });
+    }
+
+    let emailedCount = 0;
+    let failedCount = 0;
+    const failures = [];
+    const BATCH_SIZE = 5;
+
+    for (let i = 0; i < emailTargets.length; i += BATCH_SIZE) {
+      const batch = emailTargets.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map(async (target) => {
+          const outcome = await sendDonorAnnouncementEmail({
+            toEmail: target.toEmail,
+            recipientName: target.recipientName,
+            title,
+            message
+          });
+          return { target, outcome };
+        })
+      );
+
+      results.forEach(({ target, outcome }) => {
+        if (outcome?.delivered) {
+          emailedCount += 1;
+        } else {
+          failedCount += 1;
+          if (failures.length < 10) {
+            failures.push({
+              name: target.recipientName,
+              email: target.toEmail,
+              error: outcome?.error || 'Email delivery failed.'
+            });
+          }
+        }
+      });
+    }
+
+    let notificationsCreated = 0;
+    if (emailedCount > 0 && linkedUserIds.size > 0) {
+      const notificationDocs = Array.from(linkedUserIds).map((recipientId) => ({
+        recipientId,
+        title: `📢 ${title}`,
+        message,
+        type: 'system',
+        link: '/dashboard'
+      }));
+      await Notification.insertMany(notificationDocs);
+      notificationsCreated = notificationDocs.length;
+    }
+
+    const announcement = await Announcement.create({
+      title,
+      message,
+      recipientMode,
+      bloodGroupFilter: recipientMode === 'all' ? bloodGroupFilter : 'Selected',
+      recipientCount: donors.length,
+      emailedCount,
+      failedCount,
+      skippedNoEmailCount,
+      sentBy: req.user._id
+    });
+
+    if (emailedCount === 0 && failedCount > 0) {
+      return res.status(502).json({
+        success: false,
+        message: failures[0]?.error || 'Announcement email delivery via registered Gmail failed.',
+        summary: {
+          totalDonors: donors.length,
+          uniqueEmails: emailTargets.length,
+          emailedCount,
+          failedCount,
+          skippedNoEmailCount,
+          notificationsCreated,
+          failures
+        },
+        announcement
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Announcement sent to ${emailedCount} donor email${emailedCount === 1 ? '' : 's'} via registered Gmail.`,
+      summary: {
+        totalDonors: donors.length,
+        uniqueEmails: emailTargets.length,
+        emailedCount,
+        failedCount,
+        skippedNoEmailCount,
+        notificationsCreated,
+        failures
+      },
+      announcement
     });
   } catch (error) {
     next(error);

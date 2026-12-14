@@ -13,7 +13,8 @@ const {
   sendEmail,
   sendOtpEmail,
   sendUrgentBloodAlert,
-  sendContactInquiryEmail
+  sendContactInquiryEmail,
+  sendDonorAnnouncementEmail
 } = require('../src/services/emailService');
 const User = require('../src/models/User');
 const Donor = require('../src/models/Donor');
@@ -22,6 +23,8 @@ const BloodRequest = require('../src/models/BloodRequest');
 const DonationCamp = require('../src/models/DonationCamp');
 const CampRegistration = require('../src/models/CampRegistration');
 const OTP = require('../src/models/OTP');
+const Notification = require('../src/models/Notification');
+const Announcement = require('../src/models/Announcement');
 const { escapeRegex, buildCaseInsensitiveRegex } = require('../src/utils/regex');
 const { sanitizeScalarFilter, parsePagination } = require('../src/utils/query');
 const { protect, optionalProtect } = require('../src/middleware/auth');
@@ -44,7 +47,7 @@ const {
 const { getJwtSecret, assertRequiredSecrets } = require('../src/config/security');
 const { getAllowedOrigins, isOriginAllowed } = require('../src/config/cors');
 const { createDonor } = require('../src/controllers/donorController');
-const { updateDonorAdmin, exportCsv, updateUserRole } = require('../src/controllers/adminController');
+const { updateDonorAdmin, exportCsv, updateUserRole, sendAnnouncement } = require('../src/controllers/adminController');
 const { updateDonationStatus } = require('../src/controllers/donationController');
 const { getAllRequests, updateRequestStatus } = require('../src/controllers/bloodRequestController');
 const { deleteCamp } = require('../src/controllers/campController');
@@ -1405,6 +1408,139 @@ test('Auth login respects rememberMe=false with session cookie and 12h JWT expir
     Donor.findOne = origDonorFindOne;
     if (prevSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = prevSecret;
+  }
+});
+
+test('sendDonorAnnouncementEmail prioritizes registered Gmail webhook ahead of Resend/Brevo and escapes HTML', async () => {
+  const keys = ['RESEND_API_KEY', 'BREVO_API_KEY', 'EMAIL_FROM', 'EMAIL_WEBHOOK_URL', 'EMAIL_WEBHOOK_SECRET', 'SUPPRESS_OUTBOUND_EMAIL'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const origFetch = global.fetch;
+  const calledUrls = [];
+  let sentBody = null;
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.RESEND_API_KEY = 're_test';
+    process.env.BREVO_API_KEY = 'br_test';
+    process.env.EMAIL_FROM = '"Blood Hero" <sender@example.com>';
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'hook_secret_123';
+
+    global.fetch = async (url, options) => {
+      calledUrls.push(url);
+      sentBody = JSON.parse(options.body);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    const result = await sendDonorAnnouncementEmail({
+      toEmail: 'donor@example.com',
+      recipientName: '<b>Nabeel</b>',
+      title: 'Urgent <Camp>\nUpdate',
+      message: 'Line 1 <script>x</script>\nLine 2'
+    });
+
+    assert.strictEqual(result.delivered, true);
+    assert.strictEqual(calledUrls.length, 1);
+    assert.strictEqual(calledUrls[0], 'https://script.google.com/macros/s/test/exec');
+    assert.strictEqual(sentBody.subject, '[Blood Hero Announcement] Urgent <Camp> Update');
+    assert.match(sentBody.html, /&lt;b&gt;Nabeel&lt;\/b&gt;/);
+    assert.doesNotMatch(sentBody.html, /<script>/);
+    assert.match(sentBody.html, /Line 1 &lt;script&gt;x&lt;\/script&gt;<br>Line 2/);
+  } finally {
+    global.fetch = origFetch;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Admin sendAnnouncement resolves linked User email, deduplicates, skips missing, and logs notifications', async () => {
+  const keys = ['EMAIL_WEBHOOK_URL', 'EMAIL_WEBHOOK_SECRET', 'RESEND_API_KEY', 'BREVO_API_KEY', 'EMAIL_HOST', 'EMAIL_USER', 'EMAIL_PASS', 'SUPPRESS_OUTBOUND_EMAIL'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const origFetch = global.fetch;
+  const origDonorFind = Donor.find;
+  const origUserFind = User.find;
+  const origNotifInsertMany = Notification.insertMany;
+  const origAnnouncementCreate = Announcement.create;
+
+  const dispatchedTo = [];
+  const insertedNotifications = [];
+  let savedAnnouncement = null;
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'hook_secret_123';
+
+    global.fetch = async (_url, options) => {
+      const payload = JSON.parse(options.body);
+      dispatchedTo.push(payload.to);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    Donor.find = () => ({
+      select: () => ({
+        lean: async () => [
+          { _id: '65a000000000000000000001', name: 'Donor One', email: 'one@gmail.com', userId: 'u1' },
+          { _id: '65a000000000000000000002', name: 'Donor Two', email: '', userId: 'u2' },
+          { _id: '65a000000000000000000003', name: 'No Email Donor', email: '', userId: null }
+        ]
+      })
+    });
+
+    User.find = () => ({
+      select: () => ({
+        lean: async () => [{ _id: 'u2', email: 'two@gmail.com' }]
+      })
+    });
+
+    Notification.insertMany = async (docs) => {
+      insertedNotifications.push(...docs);
+      return docs;
+    };
+
+    Announcement.create = async (doc) => {
+      savedAnnouncement = doc;
+      return { _id: 'ann1', ...doc };
+    };
+
+    let statusCode = 200;
+    let body = null;
+    await sendAnnouncement(
+      {
+        body: {
+          title: 'Emergency Camp Shift',
+          message: 'Venue moved to Nagercoil GH at 10 AM.',
+          recipientMode: 'specific',
+          donorIds: ['65a000000000000000000001', '65a000000000000000000002', '65a000000000000000000003']
+        },
+        user: { _id: 'admin-1' }
+      },
+      {
+        status(code) { statusCode = code; return this; },
+        json(payload) { body = payload; return this; }
+      },
+      (err) => { throw err; }
+    );
+
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(body.success, true);
+    assert.deepStrictEqual(dispatchedTo.sort(), ['one@gmail.com', 'two@gmail.com']);
+    assert.strictEqual(body.summary.emailedCount, 2);
+    assert.strictEqual(body.summary.skippedNoEmailCount, 1);
+    assert.strictEqual(insertedNotifications.length, 2);
+    assert.strictEqual(savedAnnouncement.emailedCount, 2);
+  } finally {
+    global.fetch = origFetch;
+    Donor.find = origDonorFind;
+    User.find = origUserFind;
+    Notification.insertMany = origNotifInsertMany;
+    Announcement.create = origAnnouncementCreate;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 

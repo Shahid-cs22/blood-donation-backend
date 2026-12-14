@@ -312,22 +312,24 @@ const sendEmail = async ({ to, subject, html }, options = {}) => {
   }
 
   subject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
-  const pipeline = [];
-  if (isEmailApiConfigured()) {
-    pipeline.push({ label: 'Resend', send: () => sendViaResend({ to, subject, html }) });
-  }
-  if (isBrevoConfigured()) {
-    pipeline.push({ label: 'Brevo', send: () => sendViaBrevo({ to, subject, html }) });
-  }
-  if (isWebhookConfigured()) {
-    pipeline.push({ label: 'Webhook', send: () => sendViaWebhook({ to, subject, html }) });
-  }
-  if (isSmtpConfigured()) {
-    pipeline.push({
-      label: 'SMTP',
-      send: () => sendViaSmtp({ to, subject, html }, options.smtpTransporter)
-    });
-  }
+  const webhookStep = isWebhookConfigured()
+    ? { label: 'Webhook', send: () => sendViaWebhook({ to, subject, html }) }
+    : null;
+  const smtpStep = isSmtpConfigured()
+    ? { label: 'SMTP', send: () => sendViaSmtp({ to, subject, html }, options.smtpTransporter) }
+    : null;
+  const resendStep = isEmailApiConfigured()
+    ? { label: 'Resend', send: () => sendViaResend({ to, subject, html }) }
+    : null;
+  const brevoStep = isBrevoConfigured()
+    ? { label: 'Brevo', send: () => sendViaBrevo({ to, subject, html }) }
+    : null;
+
+  const pipeline = (
+    options.preferGmail
+      ? [webhookStep, smtpStep, resendStep, brevoStep]
+      : [resendStep, brevoStep, webhookStep, smtpStep]
+  ).filter(Boolean);
 
   if (pipeline.length === 0) {
     return { success: false, delivered: false, error: getEmailConfigurationError() };
@@ -677,11 +679,58 @@ const sendTestEmail = async (targetEmail) => {
   }
 };
 
+/**
+ * Send Admin Announcement email through registered Gmail transports (Webhook -> SMTP)
+ */
+const sendDonorAnnouncementEmail = async (
+  { toEmail, recipientName, title, message },
+  options = {}
+) => {
+  if (!toEmail || !String(toEmail).includes('@')) {
+    return { success: false, delivered: false, skipped: true, error: 'Invalid recipient email.' };
+  }
+
+  const clientUrl = process.env.CLIENT_URL
+    ? process.env.CLIENT_URL.split(',')[0].trim()
+    : 'http://localhost:5173';
+  const cleanTitle = String(title || '').replace(/[\r\n]+/g, ' ').trim();
+  const safeName = escapeHtml(recipientName || 'Donor');
+  const safeTitle = escapeHtml(cleanTitle);
+  const safeMessage = escapeHtml(message).replace(/\n/g, '<br>');
+
+  const bodyHtml = `
+    <p>Dear <strong>${safeName}</strong>,</p>
+    <p>An important update has been shared by the Blood Hero Admin team:</p>
+    <div style="background: #FFE8E8; padding: 16px; border-radius: 12px; border-left: 4px solid #BB2B29; margin: 16px 0;">
+      <p style="margin: 0 0 8px 0; font-weight: 800; color: #530404;">${safeTitle}</p>
+      <p style="margin: 0; color: #2D3748;">${safeMessage}</p>
+    </div>
+    <p>Thank you for standing ready to help save lives in Nagercoil &amp; Kanyakumari.</p>
+  `;
+
+  const html = getHtmlTemplate({
+    title: cleanTitle,
+    bodyHtml,
+    ctaText: 'Open Blood Hero Dashboard',
+    ctaUrl: `${clientUrl}/dashboard`
+  });
+
+  return sendEmail(
+    {
+      to: toEmail,
+      subject: `[Blood Hero Announcement] ${cleanTitle}`,
+      html
+    },
+    { ...options, preferGmail: true }
+  );
+};
+
 module.exports = {
   sendOtpEmail,
   sendUrgentBloodAlert,
   sendContactInquiryEmail,
   sendDonorContactRequestEmail,
+  sendDonorAnnouncementEmail,
   sendTestEmail,
   verifyEmailConfiguration,
   verifySmtpHandshake,

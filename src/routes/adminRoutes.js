@@ -9,7 +9,9 @@ const {
   updateDonorAdmin,
   importDonors,
   exportCsv,
-  testEmail
+  testEmail,
+  getAnnouncements,
+  sendAnnouncement
 } = require('../controllers/adminController');
 const { protect } = require('../middleware/auth');
 const { requireRole } = require('../middleware/requireRole');
@@ -27,6 +29,8 @@ router.put('/donors/:id', updateDonorAdmin);
 router.post('/donors/import', importDonors);
 router.get('/export/:type', exportCsv);
 router.post('/test-email', testEmail);
+router.get('/announcements', getAnnouncements);
+router.post('/announcements', sendAnnouncement);
 
 module.exports = router;
 
