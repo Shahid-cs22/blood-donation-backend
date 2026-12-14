@@ -13,6 +13,7 @@ const CampRegistration = require('../src/models/CampRegistration');
 const ContactRequest = require('../src/models/ContactRequest');
 const Notification = require('../src/models/Notification');
 const OTP = require('../src/models/OTP');
+const Announcement = require('../src/models/Announcement');
 const { hashOtp } = require('../src/controllers/authController');
 
 const PORT = process.env.PORT || 5000;
@@ -62,6 +63,7 @@ async function runE2ETests() {
   let createdRequestId = null;
   let createdDonationId = null;
   let createdCampId = null;
+  let createdAnnouncementId = null;
   let directoryDonor = null;
 
   await mongoose.connect(process.env.MONGODB_URI);
@@ -399,7 +401,56 @@ async function runE2ETests() {
     assert.strictEqual(reloginRes.status, 200, `Login with new password failed: ${reloginRes.data?.message}`);
     console.log('12. Forgot Password, Resend OTP & Password Reset: ✅ Passed');
 
-    console.log('\n🎉 ALL 12 END-TO-END WORKFLOW TESTS PASSED!');
+    // 13. Admin Announcements Route, Validation & DB Integration
+    const listAnnRes = await request('GET', '/api/admin/announcements?limit=5', null, adminToken);
+    assert.strictEqual(listAnnRes.status, 200, `Admin announcements GET failed: ${listAnnRes.data?.message}`);
+    assert.strictEqual(listAnnRes.data.success, true, 'Admin announcements response must have success=true');
+    assert.ok(Array.isArray(listAnnRes.data.announcements), 'Admin announcements must return an array');
+
+    const badAnnRes = await request(
+      'POST',
+      '/api/admin/announcements',
+      {
+        title: 'E2E Invalid Specific Announcement',
+        message: 'Testing validation with empty donorIds array.',
+        recipientMode: 'specific',
+        donorIds: []
+      },
+      adminToken
+    );
+    assert.strictEqual(badAnnRes.status, 400, 'Specific announcement without donorIds must return 400');
+
+    const sendAnnRes = await request(
+      'POST',
+      '/api/admin/announcements',
+      {
+        title: 'E2E Urgent Donor Notice',
+        message: 'Automated E2E verification for BloodHero announcement pipeline.',
+        recipientMode: 'specific',
+        donorIds: [createdDonorId]
+      },
+      adminToken
+    );
+    assert.ok(
+      sendAnnRes.status === 200 || sendAnnRes.status === 502,
+      `Expected 200 or 502 (when outbound email suppressed), got ${sendAnnRes.status}: ${sendAnnRes.data?.message}`
+    );
+    assert.ok(sendAnnRes.data?.announcement?._id, 'Announcement POST must return saved announcement._id');
+    createdAnnouncementId = sendAnnRes.data.announcement._id;
+    assert.ok(sendAnnRes.data?.summary?.uniqueEmails >= 1, 'Announcement summary must include uniqueEmails >= 1');
+
+    const verifyAnnListRes = await request('GET', '/api/admin/announcements?limit=5', null, adminToken);
+    assert.strictEqual(verifyAnnListRes.status, 200);
+    assert.ok(
+      verifyAnnListRes.data.announcements.some((a) => String(a._id) === String(createdAnnouncementId)),
+      'Saved announcement must appear in GET /api/admin/announcements history'
+    );
+
+    const dbAnnouncement = await Announcement.findById(createdAnnouncementId).lean();
+    assert.ok(dbAnnouncement, 'Announcement document must exist in MongoDB');
+    console.log('13. Admin Announcements Route, Validation & DB Integration: ✅ Passed');
+
+    console.log('\n🎉 ALL 13 END-TO-END WORKFLOW TESTS PASSED!');
   } finally {
     // Clean up all test records so production DB stays pristine
     if (createdUserId) {
@@ -416,6 +467,7 @@ async function runE2ETests() {
       await CampRegistration.deleteMany({ campId: createdCampId });
       await DonationCamp.findByIdAndDelete(createdCampId);
     }
+    if (createdAnnouncementId) await Announcement.findByIdAndDelete(createdAnnouncementId);
     if (createdDonationId) await Donation.findByIdAndDelete(createdDonationId);
     if (createdRequestId) await BloodRequest.findByIdAndDelete(createdRequestId);
     if (createdDonorId) await Donor.findByIdAndDelete(createdDonorId);

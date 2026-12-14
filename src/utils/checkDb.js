@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Verify MongoDB connectivity, collection counts, indexes across all 9 models,
+ * Verify MongoDB connectivity, collection counts, indexes across all 10 models,
  * and perform a self-cleaning OTP create/fetch/delete round-trip check.
  * Usage: npm run db:check
  */
@@ -20,6 +20,7 @@ const CampRegistration = require('../models/CampRegistration');
 const ContactRequest = require('../models/ContactRequest');
 const Notification = require('../models/Notification');
 const OTP = require('../models/OTP');
+const Announcement = require('../models/Announcement');
 
 const MODELS = [
   ['User', User],
@@ -30,7 +31,8 @@ const MODELS = [
   ['CampRegistration', CampRegistration],
   ['ContactRequest', ContactRequest],
   ['Notification', Notification],
-  ['OTP', OTP]
+  ['OTP', OTP],
+  ['Announcement', Announcement]
 ];
 
 async function runDbCheck() {

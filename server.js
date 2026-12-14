@@ -115,8 +115,10 @@ const getApiRootInfo = (req, res) => {
       donations: '/api/donations',
       bloodRequests: '/api/blood-requests',
       camps: '/api/camps',
+      contactRequests: '/api/contact-requests',
       contact: '/api/contact',
-      notifications: '/api/notifications'
+      notifications: '/api/notifications',
+      admin: '/api/admin'
     },
     uptime: process.uptime(),
     timestamp: new Date().toISOString()
