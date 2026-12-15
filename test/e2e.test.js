@@ -64,6 +64,8 @@ async function runE2ETests() {
   let createdDonationId = null;
   let createdCampId = null;
   let createdAnnouncementId = null;
+  let createdAdminRequestId = null;
+  let createdEmptyRequestId = null;
   let directoryDonor = null;
 
   await mongoose.connect(process.env.MONGODB_URI);
@@ -213,13 +215,46 @@ async function runE2ETests() {
     assert.strictEqual(adminEditRes.data.donor.city, 'Eathamozhi');
     console.log('7. Donor Enrollment + Self & Admin Profile Edits: ✅ Passed');
 
-    // 6. Create Blood Request & Auto-Match
+    // 6. Exact Blood Group Request Matching (Admin B+, User A1+, Duplicate Idempotency, 0-Match & Invalid Validation)
+    const adminBPlusReqPayload = {
+      patientName: 'E2E B+ Patient',
+      bloodGroup: 'B+',
+      unitsRequired: 2,
+      hospitalName: 'Kanyakumari Medical Center',
+      hospitalLocation: 'Near Vadasery Bus Stand, Nagercoil',
+      district: 'Kanyakumari',
+      city: 'Nagercoil',
+      requiredDate: new Date(Date.now() + 86400000).toISOString().split('T')[0],
+      contactPerson: 'Test Attender',
+      contactNumber: '9876543210',
+      emergencyDescription: 'E2E exact B+ notification verification',
+      priority: 'Urgent'
+    };
+
+    const adminReqRes = await request('POST', '/api/blood-requests', adminBPlusReqPayload, adminToken);
+    assert.strictEqual(adminReqRes.status, 201, `Admin B+ request failed: ${adminReqRes.data?.message}`);
+    assert.ok(adminReqRes.data.matchedDonorsCount >= 1, 'Live DB has active B+ donors to match');
+    createdAdminRequestId = adminReqRes.data.bloodRequest._id;
+
+    const matchedBPlusIds = (adminReqRes.data.bloodRequest.matchedDonors || []).map((m) => m.donorId);
+    const matchedBPlusDocs = await Donor.find({ _id: { $in: matchedBPlusIds } }).select('bloodGroup status isAvailable').lean();
+    assert.ok(matchedBPlusDocs.length >= 1, 'Matched B+ donors must exist in DB');
+    assert.ok(
+      matchedBPlusDocs.every((d) => d.bloodGroup === 'B+' && d.status === 'active' && d.isAvailable === true),
+      `Every matched donor for B+ request must be active & exact B+, got: ${JSON.stringify(matchedBPlusDocs)}`
+    );
+
+    const dupReqRes = await request('POST', '/api/blood-requests', adminBPlusReqPayload, adminToken);
+    assert.strictEqual(dupReqRes.status, 200, 'Duplicate rapid B+ submission must return existing request with 200');
+    assert.strictEqual(dupReqRes.data.deduplicated, true);
+    assert.strictEqual(dupReqRes.data.notificationsSentNow, 0);
+
     const reqRes = await request(
       'POST',
       '/api/blood-requests',
       {
-        patientName: 'E2E Patient',
-        bloodGroup: 'A+',
+        patientName: 'E2E A1+ Patient',
+        bloodGroup: 'A1+',
         unitsRequired: 1,
         hospitalName: 'Kanyakumari Medical Center',
         hospitalLocation: 'Nagercoil',
@@ -228,15 +263,42 @@ async function runE2ETests() {
         requiredDate: new Date(Date.now() + 86400000).toISOString().split('T')[0],
         contactPerson: 'Test Attender',
         contactNumber: '9876543210',
-        emergencyDescription: 'E2E automated verification request',
+        emergencyDescription: 'E2E automated exact A1+ verification request',
         priority: 'Urgent'
       },
       userToken
     );
-    assert.strictEqual(reqRes.status, 201, `Blood request failed: ${reqRes.data?.message}`);
-    assert.ok(reqRes.data.matchedDonorsCount >= 1, 'Should auto-match compatible donors');
+    assert.strictEqual(reqRes.status, 201, `User A1+ request failed: ${reqRes.data?.message}`);
+    assert.ok(reqRes.data.matchedDonorsCount >= 1, 'Should match exact A1+ donor');
     createdRequestId = reqRes.data.bloodRequest._id;
-    console.log(`8. Blood Request Creation & Smart Matching (${reqRes.data.matchedDonorsCount} matched): ✅ Passed`);
+    const matchedA1Ids = (reqRes.data.bloodRequest.matchedDonors || []).map((m) => m.donorId);
+    const matchedA1Docs = await Donor.find({ _id: { $in: matchedA1Ids } }).select('bloodGroup').lean();
+    assert.ok(
+      matchedA1Docs.every((d) => d.bloodGroup === 'A1+'),
+      `Every matched donor for A1+ request must be exact A1+, got: ${JSON.stringify(matchedA1Docs)}`
+    );
+
+    const badGroupRes = await request(
+      'POST',
+      '/api/blood-requests',
+      { ...adminBPlusReqPayload, patientName: 'Invalid Group', bloodGroup: 'B' },
+      userToken
+    );
+    assert.strictEqual(badGroupRes.status, 400, 'Invalid partial blood group must return 400');
+
+    const emptyGroupRes = await request(
+      'POST',
+      '/api/blood-requests',
+      { ...adminBPlusReqPayload, patientName: 'No Donor AB- Patient', bloodGroup: 'AB-' },
+      userToken
+    );
+    assert.strictEqual(emptyGroupRes.status, 201);
+    createdEmptyRequestId = emptyGroupRes.data.bloodRequest._id;
+    if (emptyGroupRes.data.matchedDonorsCount === 0) {
+      assert.strictEqual(emptyGroupRes.data.notificationStatus?.status, 'none_matched');
+      assert.match(emptyGroupRes.data.message, /No registered active donors found for AB- blood group/);
+    }
+    console.log(`8. Exact Blood Group Request Matching (B+: ${adminReqRes.data.matchedDonorsCount}, A1+: ${reqRes.data.matchedDonorsCount}, Dup Guard & Validation): ✅ Passed`);
 
     // 7. Schedule Donation & Complete with Certificate
     const donRes = await request(
@@ -469,10 +531,19 @@ async function runE2ETests() {
     }
     if (createdAnnouncementId) await Announcement.findByIdAndDelete(createdAnnouncementId);
     if (createdDonationId) await Donation.findByIdAndDelete(createdDonationId);
+    await Notification.deleteMany({
+      type: 'request',
+      message: /E2E (B\+|A1\+) Patient/
+    });
+    if (createdEmptyRequestId) await BloodRequest.findByIdAndDelete(createdEmptyRequestId);
+    if (createdAdminRequestId) await BloodRequest.findByIdAndDelete(createdAdminRequestId);
     if (createdRequestId) await BloodRequest.findByIdAndDelete(createdRequestId);
     if (createdDonorId) await Donor.findByIdAndDelete(createdDonorId);
     if (createdUserId) await User.findByIdAndDelete(createdUserId);
-    if (createdAdminId) await User.findByIdAndDelete(createdAdminId);
+    if (createdAdminId) {
+      await Notification.deleteMany({ recipientId: createdAdminId });
+      await User.findByIdAndDelete(createdAdminId);
+    }
     await OTP.deleteMany({ email: testEmail });
     await mongoose.disconnect();
   }

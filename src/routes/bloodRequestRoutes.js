@@ -7,7 +7,8 @@ const {
   getRequestById,
   updateMyRequest,
   updateRequestStatus,
-  cancelMyRequest
+  cancelMyRequest,
+  retryRequestNotifications
 } = require('../controllers/bloodRequestController');
 const { protect, optionalProtect } = require('../middleware/auth');
 const { requireVerified } = require('../middleware/requireVerified');
@@ -19,6 +20,7 @@ router.get('/:id', optionalProtect, getRequestById);
 
 // Protected actions
 router.post('/', protect, requireVerified, createRequest);
+router.post('/:id/retry-notifications', protect, requireVerified, retryRequestNotifications);
 router.put('/:id', protect, requireVerified, updateMyRequest);
 router.patch('/:id/status', protect, requireVerified, updateRequestStatus);
 router.delete('/:id', protect, requireVerified, cancelMyRequest);

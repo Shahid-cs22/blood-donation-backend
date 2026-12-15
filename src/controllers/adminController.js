@@ -11,29 +11,7 @@ const { importDonorsFromPayload } = require('../services/donorImportService');
 const { applyDonorUpdates } = require('./donorController');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
 const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
-
-const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-const buildDonorUserEmailMap = async (donors) => {
-  const userIds = Array.from(
-    new Set(donors.map((d) => (d.userId ? String(d.userId) : '')).filter(Boolean))
-  );
-  if (userIds.length === 0) return new Map();
-
-  const users = await User.find({ _id: { $in: userIds } }).select('email').lean();
-  const map = new Map();
-  users.forEach((u) => {
-    if (u.email) map.set(String(u._id), String(u.email).trim().toLowerCase());
-  });
-  return map;
-};
-
-const resolveDonorRegisteredEmail = (donor, userEmailMap) => {
-  const direct = String(donor?.email || '').trim().toLowerCase();
-  if (EMAIL_FORMAT_RE.test(direct)) return direct;
-  const fallback = donor?.userId ? userEmailMap.get(String(donor.userId)) || '' : '';
-  return EMAIL_FORMAT_RE.test(fallback) ? fallback : '';
-};
+const { buildDonorUserEmailMap, resolveDonorRegisteredEmail } = require('../utils/donorEmail');
 
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 const escapeCsvCell = (value) => {

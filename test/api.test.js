@@ -50,7 +50,8 @@ const { getAllowedOrigins, isOriginAllowed } = require('../src/config/cors');
 const { createDonor } = require('../src/controllers/donorController');
 const { updateDonorAdmin, exportCsv, updateUserRole, sendAnnouncement } = require('../src/controllers/adminController');
 const { updateDonationStatus } = require('../src/controllers/donationController');
-const { getAllRequests, updateRequestStatus } = require('../src/controllers/bloodRequestController');
+const { getAllRequests, updateRequestStatus, createRequest, retryRequestNotifications } = require('../src/controllers/bloodRequestController');
+const { normalizeExactBloodGroup } = require('../src/services/bloodRequestNotificationService');
 const { deleteCamp } = require('../src/controllers/campController');
 const {
   calculateAge,
@@ -1609,6 +1610,411 @@ test('sendDonorAnnouncementEmail links CTA button to hosted dashboard even when 
     assert.doesNotMatch(sentBody.html, /localhost:5173/);
   } finally {
     global.fetch = origFetch;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Exact blood-group notifications: all 8+1 groups, Admin & User requests, 0-match, inactive/invalid filtering', async () => {
+  const keys = ['EMAIL_WEBHOOK_URL', 'EMAIL_WEBHOOK_SECRET', 'CLIENT_URL', 'SUPPRESS_OUTBOUND_EMAIL'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const origFetch = global.fetch;
+  const origDonorFind = Donor.find;
+  const origUserFind = User.find;
+  const origReqFindOne = BloodRequest.findOne;
+  const origReqCreate = BloodRequest.create;
+  const origNotifCreate = Notification.create;
+
+  const donorPool = [
+    { _id: 'd-ap', userId: 'u-ap', name: 'Donor A+', bloodGroup: 'A+', email: 'ap1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-am', userId: 'u-am', name: 'Donor A-', bloodGroup: 'A-', email: 'am1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-a1p', userId: 'u-a1p', name: 'Donor A1+', bloodGroup: 'A1+', email: 'a1p@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-bp-1', userId: 'u-bp-1', name: 'Donor B+ Direct', bloodGroup: 'B+', email: 'bp1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-bp-2', userId: 'u-bp-linked', name: 'Donor B+ LinkedUser', bloodGroup: 'B+', email: '', status: 'active', isAvailable: true },
+    { _id: 'd-bp-paused', userId: 'u-bp-p', name: 'Paused B+', bloodGroup: 'B+', email: 'paused-bp@gmail.com', status: 'paused', isAvailable: true },
+    { _id: 'd-bp-unavail', userId: 'u-bp-u', name: 'Unavail B+', bloodGroup: 'B+', email: 'unavail-bp@gmail.com', status: 'active', isAvailable: false },
+    { _id: 'd-bp-bademail', userId: 'u-bp-bad', name: 'BadEmail B+', bloodGroup: 'B+', email: 'not-an-email', status: 'active', isAvailable: true },
+    { _id: 'd-bm', userId: 'u-bm', name: 'Donor B-', bloodGroup: 'B-', email: 'bm1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-abp', userId: 'u-abp', name: 'Donor AB+', bloodGroup: 'AB+', email: 'abp1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-abm', userId: 'u-abm', name: 'Donor AB-', bloodGroup: 'AB-', email: 'abm1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-op', userId: 'u-op', name: 'Donor O+', bloodGroup: 'O+', email: 'op1@gmail.com', status: 'active', isAvailable: true },
+    { _id: 'd-om', userId: 'u-om', name: 'Donor O-', bloodGroup: 'O-', email: 'om1@gmail.com', status: 'active', isAvailable: true }
+  ];
+
+  let activePool = donorPool;
+  let sentEmails = [];
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'hook_secret_123';
+    process.env.CLIENT_URL = 'https://bloodhero-nagercoil.vercel.app';
+
+    global.fetch = async (_url, options) => {
+      sentEmails.push(JSON.parse(options.body));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    Donor.find = (query) => ({
+      select() {
+        return {
+          async lean() {
+            return activePool.filter((d) => {
+              if (query.bloodGroup && d.bloodGroup !== query.bloodGroup) return false;
+              if (query.status && d.status !== query.status) return false;
+              if (query.isAvailable !== undefined && d.isAvailable !== query.isAvailable) return false;
+              return true;
+            });
+          }
+        };
+      }
+    });
+
+    User.find = () => ({
+      select() {
+        return {
+          async lean() {
+            return [{ _id: 'u-bp-linked', email: 'bp2-linked@gmail.com' }];
+          }
+        };
+      }
+    });
+
+    BloodRequest.findOne = () => ({
+      sort: async () => null,
+      then(resolve, reject) {
+        return Promise.resolve(null).then(resolve, reject);
+      }
+    });
+
+    BloodRequest.create = async (doc) => ({
+      ...doc,
+      _id: `req-${doc.bloodGroup}`,
+      toObject() {
+        return { ...this };
+      },
+      async save() {
+        return this;
+      }
+    });
+
+    Notification.create = async (doc) => doc;
+
+    const expectedEmailsByGroup = {
+      'A+': ['ap1@gmail.com'],
+      'A-': ['am1@gmail.com'],
+      'A1+': ['a1p@gmail.com'],
+      'B+': ['bp1@gmail.com', 'bp2-linked@gmail.com'],
+      'B-': ['bm1@gmail.com'],
+      'AB+': ['abp1@gmail.com'],
+      'AB-': ['abm1@gmail.com'],
+      'O+': ['op1@gmail.com'],
+      'O-': ['om1@gmail.com']
+    };
+
+    const groupsToTest = Object.keys(expectedEmailsByGroup);
+    for (let idx = 0; idx < groupsToTest.length; idx++) {
+      const bg = groupsToTest[idx];
+      sentEmails = [];
+      const isAdminCaller = idx % 2 === 0;
+      let statusCode = null;
+      let resBody = null;
+
+      await createRequest(
+        {
+          headers: {},
+          user: { _id: isAdminCaller ? 'admin-1' : 'user-1', name: 'Requester', role: isAdminCaller ? 'admin' : 'user' },
+          body: {
+            patientName: `Patient ${bg}`,
+            bloodGroup: bg,
+            unitsRequired: 2,
+            hospitalName: 'Nagercoil Medical Center',
+            hospitalLocation: 'Near Vadasery Bus Stand',
+            district: 'Kanyakumari',
+            city: 'Nagercoil',
+            requiredDate: '2026-12-20',
+            requiredTime: '10:00 AM',
+            contactPerson: 'Attender Ali',
+            contactNumber: '9876543210',
+            emergencyDescription: 'Urgent surgery requirement',
+            priority: 'Critical'
+          }
+        },
+        {
+          status(code) { statusCode = code; return this; },
+          json(payload) { resBody = payload; return this; }
+        },
+        (err) => { throw err; }
+      );
+
+      assert.strictEqual(statusCode, 201, `Expected 201 for ${bg}`);
+      assert.strictEqual(resBody.success, true);
+      const actualRecipients = sentEmails.map((m) => m.to).sort();
+      const expected = [...expectedEmailsByGroup[bg]].sort();
+      assert.deepStrictEqual(actualRecipients, expected, `Only ${bg} donors may receive emails`);
+
+      // Verify required content, privacy (1 recipient per email), and no unrelated donors
+      sentEmails.forEach((mail) => {
+        assert.match(mail.subject, /\[Blood Required\]/);
+        assert.match(mail.html, new RegExp(`Patient ${bg.replace('+', '\\+')}`));
+        assert.match(mail.html, /Near Vadasery Bus Stand/);
+        assert.match(mail.html, /Attender Ali/);
+        assert.match(mail.html, /9876543210/);
+        assert.match(mail.html, /https:\/\/bloodhero-nagercoil\.vercel\.app\/requests/);
+        assert.doesNotMatch(mail.html, /paused-bp@gmail\.com|unavail-bp@gmail\.com|not-an-email/);
+      });
+    }
+
+    // Invalid/partial blood group must fail validation before querying donors
+    assert.strictEqual(normalizeExactBloodGroup('B'), null);
+    assert.strictEqual(normalizeExactBloodGroup(' b+ '), 'B+');
+    let badStatus = null;
+    let badBody = null;
+    await createRequest(
+      {
+        headers: {},
+        user: { _id: 'user-1', name: 'Requester', role: 'user' },
+        body: {
+          patientName: 'Bad Group',
+          bloodGroup: 'B',
+          unitsRequired: 1,
+          hospitalName: 'GH',
+          hospitalLocation: 'Main Rd',
+          district: 'Kanyakumari',
+          city: 'Nagercoil',
+          requiredDate: '2026-12-20',
+          contactPerson: 'Ali',
+          contactNumber: '9876543210',
+          emergencyDescription: 'Need'
+        }
+      },
+      {
+        status(code) { badStatus = code; return this; },
+        json(payload) { badBody = payload; return this; }
+      },
+      (err) => { throw err; }
+    );
+    assert.strictEqual(badStatus, 400);
+    assert.strictEqual(badBody.success, false);
+
+    // No matching active donors -> request saved, 0 emails sent, clear message returned
+    activePool = donorPool.filter((d) => d.bloodGroup !== 'AB-');
+    sentEmails = [];
+    let zeroStatus = null;
+    let zeroBody = null;
+    await createRequest(
+      {
+        headers: {},
+        user: { _id: 'admin-1', name: 'Admin', role: 'admin' },
+        body: {
+          patientName: 'Zero Match Patient',
+          bloodGroup: 'AB-',
+          unitsRequired: 1,
+          hospitalName: 'GH',
+          hospitalLocation: 'Main Rd',
+          district: 'Kanyakumari',
+          city: 'Nagercoil',
+          requiredDate: '2026-12-20',
+          contactPerson: 'Ali',
+          contactNumber: '9876543210',
+          emergencyDescription: 'Need'
+        }
+      },
+      {
+        status(code) { zeroStatus = code; return this; },
+        json(payload) { zeroBody = payload; return this; }
+      },
+      (err) => { throw err; }
+    );
+    assert.strictEqual(zeroStatus, 201);
+    assert.strictEqual(sentEmails.length, 0);
+    assert.strictEqual(zeroBody.matchedDonorsCount, 0);
+    assert.strictEqual(zeroBody.notificationStatus.status, 'none_matched');
+    assert.match(zeroBody.message, /No registered active donors found for AB- blood group/);
+  } finally {
+    global.fetch = origFetch;
+    Donor.find = origDonorFind;
+    User.find = origUserFind;
+    BloodRequest.findOne = origReqFindOne;
+    BloodRequest.create = origReqCreate;
+    Notification.create = origNotifCreate;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Blood request duplicate idempotency, donor email deduplication, SMTP failure recording & safe retry', async () => {
+  const keys = ['EMAIL_WEBHOOK_URL', 'EMAIL_WEBHOOK_SECRET', 'SUPPRESS_OUTBOUND_EMAIL'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const origFetch = global.fetch;
+  const origDonorFind = Donor.find;
+  const origUserFind = User.find;
+  const origReqFindOne = BloodRequest.findOne;
+  const origReqFindById = BloodRequest.findById;
+  const origReqCreate = BloodRequest.create;
+  const origNotifCreate = Notification.create;
+
+  let storedRequest = null;
+  let sentTo = [];
+  let shouldFailSecondRecipient = true;
+
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.EMAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    process.env.EMAIL_WEBHOOK_SECRET = 'hook_secret_123';
+
+    global.fetch = async (_url, options) => {
+      const payload = JSON.parse(options.body);
+      if (shouldFailSecondRecipient && payload.to === 'failfirst@gmail.com') {
+        return { ok: false, status: 500, text: async () => 'Transient SMTP/Webhook error' };
+      }
+      sentTo.push(payload.to);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    // Include duplicate email across two B+ donors + one donor that fails initially
+    const pool = [
+      { _id: 'd1', name: 'B1', bloodGroup: 'B+', email: 'dup@gmail.com', status: 'active', isAvailable: true },
+      { _id: 'd2', name: 'B2', bloodGroup: 'B+', email: 'dup@gmail.com', status: 'active', isAvailable: true },
+      { _id: 'd3', name: 'B3', bloodGroup: 'B+', email: 'failfirst@gmail.com', status: 'active', isAvailable: true }
+    ];
+
+    Donor.find = (query) => ({
+      select() {
+        return {
+          async lean() {
+            const ids = query._id?.$in ? new Set(query._id.$in.map(String)) : null;
+            return pool.filter((d) => (!ids || ids.has(d._id)) && d.bloodGroup === 'B+');
+          }
+        };
+      }
+    });
+    User.find = () => ({ select: () => ({ lean: async () => [] }) });
+    Notification.create = async (doc) => doc;
+    BloodRequest.findOne = (filter) => {
+      const match =
+        storedRequest && filter.idempotencyKey && storedRequest.idempotencyKey === filter.idempotencyKey
+          ? storedRequest
+          : null;
+      return {
+        sort: async () => match,
+        then(resolve, reject) {
+          return Promise.resolve(match).then(resolve, reject);
+        }
+      };
+    };
+    BloodRequest.create = async (doc) => {
+      storedRequest = {
+        ...doc,
+        _id: 'req-dup-1',
+        requesterId: { toString: () => String(doc.requesterId) },
+        toObject() {
+          return { ...this };
+        },
+        async save() {
+          return this;
+        }
+      };
+      return storedRequest;
+    };
+    BloodRequest.findById = async () => storedRequest;
+
+    const payloadBody = {
+      patientName: 'Idem Patient',
+      bloodGroup: 'B+',
+      unitsRequired: 1,
+      hospitalName: 'City Care',
+      hospitalLocation: 'Main Rd',
+      district: 'Kanyakumari',
+      city: 'Nagercoil',
+      requiredDate: '2026-12-20',
+      contactPerson: 'Ali',
+      contactNumber: '9876543210',
+      emergencyDescription: 'Need B+'
+    };
+
+    // First submit: dup@gmail.com sent once (not twice!), failfirst@gmail.com recorded as failed
+    let firstStatus = null;
+    let firstRes = null;
+    await createRequest(
+      {
+        headers: { 'idempotency-key': 'idem-key-xyz' },
+        user: { _id: 'user-99', name: 'Ali', role: 'user' },
+        body: payloadBody
+      },
+      {
+        status(c) { firstStatus = c; return this; },
+        json(p) { firstRes = p; return this; }
+      },
+      (err) => { throw err; }
+    );
+
+    assert.strictEqual(firstStatus, 201);
+    assert.deepStrictEqual(sentTo, ['dup@gmail.com']);
+    assert.strictEqual(firstRes.notificationStatus.status, 'partial_failure');
+    assert.strictEqual(firstRes.notificationStatus.sentCount, 1);
+    assert.strictEqual(firstRes.notificationStatus.failedCount, 1);
+    assert.strictEqual(
+      JSON.stringify(firstRes.notificationStatus).includes('dup@gmail.com'),
+      false,
+      'Donor raw email PII must not be exposed in API response'
+    );
+
+    // Duplicate submit with same idempotencyKey -> returns existing request, 0 extra emails
+    sentTo = [];
+    let dupStatus = null;
+    let dupRes = null;
+    await createRequest(
+      {
+        headers: { 'idempotency-key': 'idem-key-xyz' },
+        user: { _id: 'user-99', name: 'Ali', role: 'user' },
+        body: payloadBody
+      },
+      {
+        status(c) { dupStatus = c; return this; },
+        json(p) { dupRes = p; return this; }
+      },
+      (err) => { throw err; }
+    );
+    assert.strictEqual(dupStatus, 200);
+    assert.strictEqual(dupRes.deduplicated, true);
+    assert.strictEqual(dupRes.notificationsSentNow, 0);
+    assert.strictEqual(sentTo.length, 0);
+
+    // Retry failed notifications after webhook recovers -> retries ONLY failfirst@gmail.com (never resends dup@gmail.com)
+    shouldFailSecondRecipient = false;
+    sentTo = [];
+    let retryStatus = null;
+    let retryRes = null;
+    await retryRequestNotifications(
+      {
+        params: { id: 'req-dup-1' },
+        headers: {},
+        user: { _id: 'user-99', name: 'Ali', role: 'user' }
+      },
+      {
+        status(c) { retryStatus = c; return this; },
+        json(p) { retryRes = p; return this; }
+      },
+      (err) => { throw err; }
+    );
+    assert.strictEqual(retryStatus, 200);
+    assert.deepStrictEqual(sentTo, ['failfirst@gmail.com']);
+    assert.strictEqual(retryRes.notificationStatus.status, 'sent');
+    assert.strictEqual(retryRes.notificationStatus.sentCount, 2);
+    assert.strictEqual(retryRes.notificationStatus.failedCount, 0);
+  } finally {
+    global.fetch = origFetch;
+    Donor.find = origDonorFind;
+    User.find = origUserFind;
+    BloodRequest.findOne = origReqFindOne;
+    BloodRequest.findById = origReqFindById;
+    BloodRequest.create = origReqCreate;
+    Notification.create = origNotifCreate;
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;

@@ -1,15 +1,20 @@
 const crypto = require('crypto');
 const BloodRequest = require('../models/BloodRequest');
-const Donor = require('../models/Donor');
 const Notification = require('../models/Notification');
-const { getCompatibleDonorGroups } = require('../services/matchingService');
-const { sendUrgentBloodAlert } = require('../services/emailService');
+const {
+  SUPPORTED_BLOOD_GROUPS,
+  normalizeExactBloodGroup,
+  findExactMatchingDonors,
+  dispatchBloodRequestNotifications,
+  retryFailedBloodRequestNotifications
+} = require('../services/bloodRequestNotificationService');
 const { buildCaseInsensitiveRegex } = require('../utils/regex');
 const { sanitizeScalarFilter, parsePagination } = require('../utils/query');
 
 const ACTIVE_REQUEST_STATUSES = ['Pending', 'Approved', 'Donor Found', 'In Progress'];
 const CLOSED_REQUEST_STATUSES = ['Fulfilled', 'Cancelled', 'Rejected'];
 const VALID_REQUEST_STATUSES = [...ACTIVE_REQUEST_STATUSES, ...CLOSED_REQUEST_STATUSES];
+const DUPLICATE_SUBMISSION_WINDOW_MS = 2 * 60 * 1000;
 
 // Helper to generate unique Request ID: REQ-YYYY-XXXX
 const generateRequestId = () => {
@@ -18,59 +23,118 @@ const generateRequestId = () => {
   return `REQ-${year}-${rand}`;
 };
 
-const findMatchedDonorsForRequest = async ({ bloodGroup, district, city, requesterId }) => {
-  const compatibleGroups = getCompatibleDonorGroups(bloodGroup);
-  return Donor.find({
-    bloodGroup: { $in: compatibleGroups },
-    isAvailable: true,
-    status: 'active',
-    userId: { $ne: requesterId },
-    $or: [
-      { district: { $regex: buildCaseInsensitiveRegex(district) } },
-      { city: { $regex: buildCaseInsensitiveRegex(city) } }
-    ]
-  }).limit(15);
+const extractIdempotencyKey = (req) => {
+  const headerVal = req.get?.('idempotency-key') || req.headers?.['idempotency-key'];
+  const raw = headerVal || req.body?.idempotencyKey;
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : '';
+};
+
+const findExistingDuplicateRequest = async ({
+  requesterId,
+  idempotencyKey,
+  patientName,
+  bloodGroup,
+  hospitalName,
+  contactNumber,
+  requiredDate
+}) => {
+  if (idempotencyKey) {
+    const byKey = await BloodRequest.findOne({ requesterId, idempotencyKey });
+    if (byKey) return byKey;
+  }
+
+  const windowStart = new Date(Date.now() - DUPLICATE_SUBMISSION_WINDOW_MS);
+  return BloodRequest.findOne({
+    requesterId,
+    bloodGroup,
+    patientName,
+    hospitalName,
+    contactNumber,
+    requiredDate,
+    createdAt: { $gte: windowStart }
+  }).sort({ createdAt: -1 });
 };
 
 /**
- * @desc    Submit a new Blood Request
+ * @desc    Submit a new Blood Request (Exact Blood Group Notification)
  * @route   POST /api/blood-requests
  * @access  Private (Verified)
  */
 exports.createRequest = async (req, res, next) => {
   try {
-    const {
-      patientName,
-      bloodGroup,
-      unitsRequired,
-      hospitalName,
-      hospitalLocation,
-      district,
-      city,
-      requiredDate,
-      requiredTime,
-      contactPerson,
-      contactNumber,
-      emergencyDescription,
-      priority = 'Urgent',
-      notes = ''
-    } = req.body;
+    const patientName = typeof req.body.patientName === 'string' ? req.body.patientName.trim() : '';
+    const exactBloodGroup = normalizeExactBloodGroup(req.body.bloodGroup);
+    const unitsNum = Number.parseInt(req.body.unitsRequired, 10);
+    const hospitalName = typeof req.body.hospitalName === 'string' ? req.body.hospitalName.trim() : '';
+    const hospitalLocation = typeof req.body.hospitalLocation === 'string' ? req.body.hospitalLocation.trim() : '';
+    const district = typeof req.body.district === 'string' ? req.body.district.trim() : '';
+    const city = typeof req.body.city === 'string' ? req.body.city.trim() : '';
+    const requiredDateRaw = req.body.requiredDate;
+    const requiredDateObj = requiredDateRaw ? new Date(requiredDateRaw) : null;
+    const requiredTime = typeof req.body.requiredTime === 'string' ? req.body.requiredTime.trim() : 'Immediate';
+    const contactPerson = typeof req.body.contactPerson === 'string' ? req.body.contactPerson.trim() : '';
+    const contactNumber = typeof req.body.contactNumber === 'string' ? req.body.contactNumber.trim() : '';
+    const emergencyDescription = typeof req.body.emergencyDescription === 'string' ? req.body.emergencyDescription.trim() : '';
+    const priority = ['Normal', 'Urgent', 'Critical'].includes(req.body.priority) ? req.body.priority : 'Urgent';
+    const notes = typeof req.body.notes === 'string' ? req.body.notes.trim() : '';
 
-    if (!patientName || !bloodGroup || !unitsRequired || !hospitalName || !hospitalLocation || !district || !city || !requiredDate || !contactPerson || !contactNumber || !emergencyDescription) {
+    if (req.body.bloodGroup !== undefined && !exactBloodGroup) {
       return res.status(400).json({
         success: false,
-        message: 'Please fill in all required blood request fields.'
+        message: `Invalid blood group. Supported groups: ${SUPPORTED_BLOOD_GROUPS.join(', ')}.`
+      });
+    }
+
+    if (
+      !patientName ||
+      !exactBloodGroup ||
+      !Number.isInteger(unitsNum) ||
+      unitsNum < 1 ||
+      unitsNum > 20 ||
+      !hospitalName ||
+      !hospitalLocation ||
+      !district ||
+      !city ||
+      !requiredDateObj ||
+      Number.isNaN(requiredDateObj.getTime()) ||
+      !contactPerson ||
+      !contactNumber ||
+      !emergencyDescription
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please fill in all required blood request fields with valid values.'
+      });
+    }
+
+    const idempotencyKey = extractIdempotencyKey(req);
+    const existingDuplicate = await findExistingDuplicateRequest({
+      requesterId: req.user._id,
+      idempotencyKey,
+      patientName,
+      bloodGroup: exactBloodGroup,
+      hospitalName,
+      contactNumber,
+      requiredDate: requiredDateObj
+    });
+
+    if (existingDuplicate) {
+      return res.status(200).json({
+        success: true,
+        deduplicated: true,
+        notificationsSentNow: 0,
+        message: 'Duplicate request submission detected. Returning existing blood request without resending notifications.',
+        requestId: existingDuplicate.requestId,
+        matchedDonorsCount: existingDuplicate.matchedDonors?.length || 0,
+        notificationStatus: existingDuplicate.notificationDelivery || null,
+        bloodRequest: existingDuplicate
       });
     }
 
     const requestId = generateRequestId();
-
-    const matchedDonors = await findMatchedDonorsForRequest({
-      bloodGroup,
-      district,
-      city,
-      requesterId: req.user._id
-    });
+    const matchedDonors = await findExactMatchingDonors({ bloodGroup: exactBloodGroup });
 
     const matchedRecords = matchedDonors.map(donor => ({
       donorId: donor._id,
@@ -78,65 +142,75 @@ exports.createRequest = async (req, res, next) => {
       response: 'Notified'
     }));
 
-    const bloodRequest = await BloodRequest.create({
-      requestId,
-      requesterId: req.user._id,
-      requesterName: req.user.name,
-      patientName,
-      bloodGroup,
-      unitsRequired: parseInt(unitsRequired, 10),
-      hospitalName,
-      hospitalLocation,
-      district,
-      city,
-      requiredDate,
-      requiredTime: requiredTime || 'Immediate',
-      contactPerson,
-      contactNumber,
-      emergencyDescription,
-      priority,
-      status: priority === 'Critical' ? 'Approved' : 'Pending',
-      matchedDonors: matchedRecords,
-      notes
-    });
+    let bloodRequest;
+    try {
+      bloodRequest = await BloodRequest.create({
+        requestId,
+        requesterId: req.user._id,
+        requesterName: req.user.name,
+        patientName,
+        bloodGroup: exactBloodGroup,
+        unitsRequired: unitsNum,
+        hospitalName,
+        hospitalLocation,
+        district,
+        city,
+        requiredDate: requiredDateObj,
+        requiredTime: requiredTime || 'Immediate',
+        contactPerson,
+        contactNumber,
+        emergencyDescription,
+        priority,
+        status: priority === 'Critical' ? 'Approved' : 'Pending',
+        matchedDonors: matchedRecords,
+        notes,
+        ...(idempotencyKey ? { idempotencyKey } : {})
+      });
+    } catch (createErr) {
+      if (createErr?.code === 11000 && idempotencyKey) {
+        const winner = await BloodRequest.findOne({ requesterId: req.user._id, idempotencyKey });
+        if (winner) {
+          return res.status(200).json({
+            success: true,
+            deduplicated: true,
+            notificationsSentNow: 0,
+            message: 'Duplicate request submission detected. Returning existing blood request without resending notifications.',
+            requestId: winner.requestId,
+            matchedDonorsCount: winner.matchedDonors?.length || 0,
+            notificationStatus: winner.notificationDelivery || null,
+            bloodRequest: winner
+          });
+        }
+      }
+      throw createErr;
+    }
 
     const requestOrigin = req.get?.('origin') || req.headers?.origin;
-
-    for (const donor of matchedDonors) {
-      try {
-        if (donor.userId) {
-          await Notification.create({
-            recipientId: donor.userId,
-            title: `🚨 Urgent: ${bloodGroup} Blood Needed`,
-            message: `Patient ${patientName} urgently needs ${unitsRequired} unit(s) of ${bloodGroup} at ${hospitalName}, ${city}.`,
-            type: 'request',
-            link: '/requests'
-          });
-        }
-
-        if (donor.email && donor.email.includes('@')) {
-          sendUrgentBloodAlert(donor.email, donor.name, bloodRequest, { clientUrl: requestOrigin }).catch(err => {
-            console.error(`Email dispatch error for donor ${donor.email}:`, err.message);
-          });
-        }
-      } catch (err) {
-        console.error('Notification error:', err.message);
-      }
-    }
+    const notificationResult = await dispatchBloodRequestNotifications({
+      bloodRequest,
+      matchedDonors,
+      requestOrigin
+    });
 
     await Notification.create({
       recipientId: req.user._id,
       title: 'Blood Request Submitted',
-      message: `Your blood request (${requestId}) for patient ${patientName} has been recorded. ${matchedDonors.length} eligible donors were matched nearby.`,
+      message:
+        matchedDonors.length === 0
+          ? `Your blood request (${requestId}) for ${exactBloodGroup} was created. No registered active ${exactBloodGroup} donors were found.`
+          : `Your blood request (${requestId}) for patient ${patientName} (${exactBloodGroup}) has been recorded. ${notificationResult.sentCount}/${matchedDonors.length} exact-group donor email(s) sent.`,
       type: 'request',
       link: '/dashboard'
     });
 
     res.status(201).json({
       success: true,
-      message: `Blood request submitted successfully! ${matchedDonors.length} nearby donors have been notified.`,
+      deduplicated: false,
+      message: notificationResult.message,
       requestId,
       matchedDonorsCount: matchedDonors.length,
+      notificationsSentNow: notificationResult.notificationsSentNow,
+      notificationStatus: bloodRequest.notificationDelivery,
       bloodRequest
     });
   } catch (error) {
@@ -334,13 +408,21 @@ exports.updateMyRequest = async (req, res, next) => {
       notes
     } = req.body;
 
-    const matchingChanged =
-      (bloodGroup && bloodGroup !== request.bloodGroup) ||
-      (district && district !== request.district) ||
-      (city && city !== request.city);
+    const previousBloodGroup = request.bloodGroup;
+    if (bloodGroup !== undefined) {
+      const exactUpdatedGroup = normalizeExactBloodGroup(bloodGroup);
+      if (!exactUpdatedGroup) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid blood group. Supported groups: ${SUPPORTED_BLOOD_GROUPS.join(', ')}.`
+        });
+      }
+      request.bloodGroup = exactUpdatedGroup;
+    }
+
+    const matchingChanged = Boolean(bloodGroup !== undefined && request.bloodGroup !== previousBloodGroup);
 
     if (patientName) request.patientName = patientName;
-    if (bloodGroup) request.bloodGroup = bloodGroup;
     if (unitsRequired) request.unitsRequired = unitsRequired;
     if (hospitalName) request.hospitalName = hospitalName;
     if (hospitalLocation) request.hospitalLocation = hospitalLocation;
@@ -355,11 +437,8 @@ exports.updateMyRequest = async (req, res, next) => {
     if (notes !== undefined) request.notes = notes;
 
     if (matchingChanged) {
-      const matchedDonors = await findMatchedDonorsForRequest({
-        bloodGroup: request.bloodGroup,
-        district: request.district,
-        city: request.city,
-        requesterId: request.requesterId
+      const matchedDonors = await findExactMatchingDonors({
+        bloodGroup: request.bloodGroup
       });
       request.matchedDonors = matchedDonors.map(donor => ({
         donorId: donor._id,
@@ -494,6 +573,48 @@ exports.cancelMyRequest = async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: 'Blood request cancelled successfully.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Retry Failed Email Notifications for a Blood Request (Never resends to sent donors)
+ * @route   POST /api/blood-requests/:id/retry-notifications
+ * @access  Private (Owner or Admin)
+ */
+exports.retryRequestNotifications = async (req, res, next) => {
+  try {
+    const request = await BloodRequest.findById(req.params.id);
+    if (!request) {
+      return res.status(404).json({
+        success: false,
+        message: 'Blood request not found.'
+      });
+    }
+
+    const isOwner = request.requesterId.toString() === req.user._id.toString();
+    const isAdmin = req.user.role === 'admin';
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You do not have permission to retry notifications for this request.'
+      });
+    }
+
+    const requestOrigin = req.get?.('origin') || req.headers?.origin;
+    const result = await retryFailedBloodRequestNotifications({
+      bloodRequest: request,
+      requestOrigin
+    });
+
+    res.status(200).json({
+      success: true,
+      message: result.message,
+      notificationsSentNow: result.notificationsSentNow,
+      notificationStatus: request.notificationDelivery,
+      bloodRequest: request
     });
   } catch (error) {
     next(error);

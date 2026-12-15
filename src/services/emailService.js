@@ -508,18 +508,29 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails, optio
       ? requestDetails.toObject()
       : (requestDetails || {});
   const safe = Object.fromEntries(Object.entries(rawRequest).map(([key, value]) => [key, escapeHtml(value)]));
-  const title = `🚨 URGENT: Blood Needed for Patient (${safe.bloodGroup})`;
+  const formattedDate = rawRequest.requiredDate
+    ? escapeHtml(new Date(rawRequest.requiredDate).toLocaleDateString())
+    : 'Immediate';
+  const requiredWhen = rawRequest.requiredTime
+    ? `${formattedDate} (${safe.requiredTime})`
+    : formattedDate;
+  const locationParts = [safe.hospitalLocation, safe.city, safe.district].filter(Boolean).join(', ');
+  const contactSummary = [safe.contactPerson, safe.contactNumber].filter(Boolean).join(' — ') || 'See Blood Hero dashboard';
+  const title = `🚨 Blood Required: ${safe.bloodGroup} Blood Needed`;
   const bodyHtml = `
-    <p>Dear <strong>${escapeHtml(donorName)}</strong>,</p>
-    <p>An urgent blood request matching your blood group (<strong>${safe.bloodGroup}</strong>) has been posted near you:</p>
+    <p>Dear <strong>${escapeHtml(donorName || 'Donor')}</strong>,</p>
+    <p>An urgent blood request matching your exact blood group (<strong>${safe.bloodGroup}</strong>) has been posted on Blood Hero:</p>
     <ul>
       <li><strong>Patient:</strong> ${safe.patientName}</li>
-      <li><strong>Blood Group:</strong> ${safe.bloodGroup} (${safe.unitsRequired} Unit(s))</li>
-      <li><strong>Hospital:</strong> ${safe.hospitalName}, ${safe.city}</li>
-      <li><strong>Priority:</strong> <span style="color: #BB2B29; font-weight: bold;">${safe.priority}</span></li>
-      <li><strong>Required By:</strong> ${escapeHtml(new Date(requestDetails.requiredDate).toLocaleDateString())}</li>
+      <li><strong>Required Blood Group:</strong> ${safe.bloodGroup}</li>
+      <li><strong>Units Required:</strong> ${safe.unitsRequired} Unit(s)</li>
+      <li><strong>Hospital &amp; Location:</strong> ${safe.hospitalName}${locationParts ? `, ${locationParts}` : ''}</li>
+      <li><strong>Priority:</strong> <span style="color: #BB2B29; font-weight: bold;">${safe.priority || 'Urgent'}</span></li>
+      <li><strong>Required By:</strong> ${requiredWhen}</li>
+      <li><strong>Contact Information:</strong> ${contactSummary}</li>
+      ${safe.emergencyDescription ? `<li><strong>Emergency Details:</strong> ${safe.emergencyDescription}</li>` : ''}
     </ul>
-    <p>If you are able and eligible to donate, you could save a life today!</p>
+    <p>Because your registered blood group is <strong>${safe.bloodGroup}</strong>, please contact the attender or respond in Blood Hero if you are eligible and available to donate today.</p>
   `;
 
   const clientUrl = resolvePublicClientUrl(options.clientUrl);
@@ -530,11 +541,14 @@ const sendUrgentBloodAlert = async (donorEmail, donorName, requestDetails, optio
     ctaUrl: `${clientUrl}/requests`
   });
 
-  const result = await sendEmail({
-    to: donorEmail,
-    subject: `[Urgent Need] ${requestDetails.bloodGroup} Blood Required at ${requestDetails.hospitalName}`,
-    html
-  });
+  const result = await sendEmail(
+    {
+      to: donorEmail,
+      subject: `[Blood Required] ${rawRequest.bloodGroup || ''} Blood Needed at ${rawRequest.hospitalName || 'Hospital'}`,
+      html
+    },
+    { ...options, preferGmail: true }
+  );
   if (result.delivered) return result;
 
   console.error(`⚠️ Urgent blood alert email failed: ${result.error}`);

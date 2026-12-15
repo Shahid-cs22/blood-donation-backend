@@ -106,6 +106,34 @@ const bloodRequestSchema = new mongoose.Schema(
     notes: {
       type: String,
       default: ''
+    },
+    idempotencyKey: {
+      type: String,
+      trim: true
+    },
+    notificationDelivery: {
+      status: {
+        type: String,
+        enum: ['pending', 'none_matched', 'no_valid_emails', 'sent', 'partial_failure', 'failed'],
+        default: 'pending'
+      },
+      totalMatched: { type: Number, default: 0 },
+      emailableCount: { type: Number, default: 0 },
+      sentCount: { type: Number, default: 0 },
+      failedCount: { type: Number, default: 0 },
+      skippedCount: { type: Number, default: 0 },
+      lastAttemptAt: { type: Date, default: null },
+      recipients: [
+        {
+          donorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Donor' },
+          maskedEmail: { type: String, default: '' },
+          emailHash: { type: String, default: '' },
+          status: { type: String, enum: ['sent', 'failed', 'skipped'], default: 'failed' },
+          error: { type: String, default: '' },
+          attemptedAt: { type: Date, default: Date.now },
+          deliveredAt: { type: Date, default: null }
+        }
+      ]
     }
   },
   {
@@ -114,6 +142,10 @@ const bloodRequestSchema = new mongoose.Schema(
 );
 
 bloodRequestSchema.index({ requesterId: 1, createdAt: -1 });
+bloodRequestSchema.index(
+  { requesterId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
 bloodRequestSchema.index({ bloodGroup: 1, status: 1 });
 bloodRequestSchema.index({ priority: 1, status: 1 });
 bloodRequestSchema.index({ district: 1, city: 1 });
